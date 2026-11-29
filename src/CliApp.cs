@@ -71,6 +71,7 @@ namespace SdvKb
                 "build" => RunBuild(rest),
                 "shader" or "shader-compile" or "fx" => RunShaderCompile(rest),
                 "pack" or "package" => RunPack(rest),
+                "publish" or "nexus-publish" => RunPublish(rest),
 
                 // Offline & Live Map / Tilesheet / Sprite Toolchain
                 "tilesheet" => RunTilesheet(rest),
@@ -859,13 +860,127 @@ namespace SdvKb
         private static int RunPack(string[] args)
         {
             var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
-            string? outZip = GetOption(args, "--out", "-o");
+            string? outZip = GetOption(args, "--out", "--output", "-o");
             bool skipCheck = HasFlag(args, "--skip-check");
-            string modPath = GetOption(args, "--project", "-p") ?? GetPositionalQuery(args, "--project", "-p", "--game-path", "-g", "--out", "-o");
+            bool keepCjkFolder = HasFlag(args, "--keep-cjk-folder");
+            string modPath = GetOption(args, "--project", "-p") ?? GetPositionalQuery(args, "--project", "-p", "--game-path", "-g", "--out", "--output", "-o");
             if (string.IsNullOrWhiteSpace(modPath))
                 modPath = Directory.GetCurrentDirectory();
 
-            var res = ModPackager.PackageMod(modPath, cfg.GamePath, outZip, skipCheck);
+            var res = ModPackager.PackageMod(modPath, cfg.GamePath, outZip, skipCheck, forceAsciiFolder: !keepCjkFolder);
+            PrintJson(res);
+            return res.Ok ? 0 : 1;
+        }
+
+        private static int RunPublish(string[] args)
+        {
+            string[] valOpts =
+            {
+                "--project", "-p", "--game-path", "-g",
+                "--set-key", "--api-key", "--api-base",
+                "--nexus-id", "--file-id", "--zip", "--version",
+                "--file-name", "--name", "--description", "-d",
+                "--changelog", "-m", "--changelog-file", "-F",
+                "--category", "--game-domain"
+            };
+            EnsureCommandOptions(
+                "publish",
+                args,
+                valOpts,
+                "--key-status", "--clear-key",
+                "--no-archive", "--keep-old",
+                "--no-update-version", "--new-file",
+                "--skip-check", "--dry-run", "--force");
+
+            string? setKey = GetOption(args, "--set-key");
+            bool clearKey = HasFlag(args, "--clear-key");
+            bool keyStatus = HasFlag(args, "--key-status");
+
+            if (!string.IsNullOrWhiteSpace(setKey))
+            {
+                KbConfig.SaveNexusApiKey(setKey);
+                PrintJson(new
+                {
+                    ok = true,
+                    action = "set_key",
+                    keyConfigured = true,
+                    keyMask = NexusPublisher.MaskApiKey(setKey),
+                    configPath = KbConfig.ConfigFilePath
+                });
+                return 0;
+            }
+
+            if (clearKey)
+            {
+                KbConfig.SaveNexusApiKey(null);
+                PrintJson(new
+                {
+                    ok = true,
+                    action = "clear_key",
+                    keyConfigured = false,
+                    configPath = KbConfig.ConfigFilePath
+                });
+                return 0;
+            }
+
+            if (keyStatus)
+            {
+                var (resolvedKey, src) = KbConfig.ResolveNexusApiKey(GetOption(args, "--api-key"));
+                PrintJson(new
+                {
+                    ok = true,
+                    keyConfigured = !string.IsNullOrWhiteSpace(resolvedKey),
+                    source = src,
+                    keyMask = NexusPublisher.MaskApiKey(resolvedKey),
+                    configPath = KbConfig.ConfigFilePath
+                });
+                return 0;
+            }
+
+            var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
+            string modPath = GetOption(args, "--project", "-p") ?? GetPositionalQuery(args, valOpts);
+            if (string.IsNullOrWhiteSpace(modPath))
+                modPath = Directory.GetCurrentDirectory();
+
+            string? changelog = GetOption(args, "--changelog", "-m");
+            string? changelogFile = GetOption(args, "--changelog-file", "-F");
+            if (!string.IsNullOrWhiteSpace(changelogFile))
+            {
+                if (!File.Exists(changelogFile!))
+                    throw new FileNotFoundException($"Changelog file not found: `{changelogFile}`.");
+                changelog = File.ReadAllText(changelogFile!, Encoding.UTF8);
+            }
+            else if (!string.IsNullOrWhiteSpace(changelog) && changelog!.StartsWith("@", StringComparison.Ordinal) && changelog.Length > 1)
+            {
+                string atFile = changelog.Substring(1).Trim();
+                if (File.Exists(atFile))
+                    changelog = File.ReadAllText(atFile, Encoding.UTF8);
+            }
+
+            var pubOpts = new NexusPublishOptions
+            {
+                ModDir = modPath,
+                GamePath = cfg.GamePath,
+                ExplicitApiKey = GetOption(args, "--api-key"),
+                ApiBaseOverride = GetOption(args, "--api-base"),
+                ExplicitNexusModId = GetOption(args, "--nexus-id"),
+                ExplicitFileId = GetOption(args, "--file-id"),
+                ExplicitZipPath = GetOption(args, "--zip"),
+                VersionOverride = GetOption(args, "--version"),
+                DisplayFileName = GetOption(args, "--file-name", "--name"),
+                FileDescription = GetOption(args, "--description", "-d"),
+                Changelog = changelog,
+                Category = GetOption(args, "--category") ?? "main",
+                GameDomain = GetOption(args, "--game-domain") ?? "stardewvalley",
+                ArchiveExistingFile = !HasFlag(args, "--no-archive", "--keep-old"),
+                UpdateModVersion = !HasFlag(args, "--no-update-version"),
+                CreateNewFileChain = HasFlag(args, "--new-file"),
+                SkipStaticCheck = HasFlag(args, "--skip-check"),
+                DryRun = HasFlag(args, "--dry-run"),
+                ForceSameVersion = HasFlag(args, "--force")
+            };
+
+            var res = NexusPublisher.PublishUpdate(pubOpts);
             PrintJson(res);
             return res.Ok ? 0 : 1;
         }
@@ -2554,7 +2669,8 @@ OPTIONS:
   shader                      内置免装 HLSL `.fx -> .mgfxo` 编译器（对齐星露谷 1.6 DesktopGL MGFX v9 字节码，支持子目录 `#include`）
   check                       深度静态校验（1.6 GameData/跨表外键断链/NPC日程对话肖像/.fx着色器/Harmony验签/MonoGame渲染坑/联机隐患/.tmx）
   build                       免 SDK 秒编 C# 模组与全部 `*.fx` 着色器（默认启用 `AssemblyPublicizer` 免反射直访私有成员 + Harmony 验签）
-  pack                        规范化发布打包：自动编译+全量静态校验并生成剔除源码/`.fx`/PDB 的标准 `<ModName> <Version>.zip`
+  pack                        规范化发布打包：自动编译+全量静态校验并生成纯英文顶层目录、剔除源码/`.fx`/PDB 的 `<ModName> <Version>.zip`
+  publish                     Nexus Mods 官方 API v3 免验证一键更新发版（自动识别 `Nexus:<ID>`、直传新包、归档旧版并同步 Changelog）
 
 地图、精灵图与贴图离线/实机工具链:
   tilesheet                   从原版解包目录导出贴图 PNG，支持 `--grid` 自动叠加 `0..N` TileIndex 编号网格
@@ -2901,7 +3017,31 @@ OPTIONS:
   sdv-dev build [--project <ModDir>] [--deploy [--both | --single-target]] [--mods-path <Dir>] [--no-publicize]
       免装 .NET SDK 秒编 .NET 6.0 C# 模组并自动将工程内全部 `*.fx` 编译为 `.mgfxo`；加 `--deploy` 时默认无锁同步到真实 `<GamePath>\Mods` 及已存在的 `isolated-mods` 双端目录（免手写 `Copy-Item`）！
   sdv-dev pack [--project <ModDir>] [--out <Release.zip>] [--skip-check]
-      编译 + 全量静态校验通过后，生成顶层带 `<ModName>/manifest.json`、剔除全部源码/`.fx`/PDB/临时配置的标准发布压缩包并输出 SHA256。");
+      编译 + 全量静态校验通过后，生成纯 ASCII 英文顶层目录 `<ModName>/manifest.json`、剔除全部源码/`.fx`/PDB/临时配置的标准发布压缩包并输出 SHA256。
+  sdv-dev publish [<ModDir>] [--changelog ""<更新日志>"" | -F <notes.md>] [--description ""<=255字简述""] [--dry-run]
+      走官方 Nexus Mods Upload API v3 免浏览器一键发版更新（详情见 `sdv-dev help publish`）。");
+                    break;
+
+                case "publish":
+                case "nexus-publish":
+                    Console.WriteLine(@"# sdv-dev publish — Nexus Mods 官方 API v3 免浏览器/免人机验证一键更新发版 (1 -> N)
+
+首次配置 API Key（只需执行一次，保存在 `~/.local/share/sdv-dev/config.json`，也可设环境变量 `NEXUS_API_KEY`）：
+  sdv-dev publish --set-key <YOUR_PERSONAL_API_KEY>
+  sdv-dev publish --key-status                         查看当前已配置的 API Key 状态（脱敏显示）
+  sdv-dev publish --clear-key                          清除本地保存的 API Key
+  - 获取位置：登录 nexusmods.com -> 头像 Site Preferences -> API Access -> Personal API Key。
+
+日常一键发版更新用法：
+  sdv-dev publish [<ModDir>] --dry-run                 不上传文件，仅执行本地编译体检打包 + 远端 Nexus 模组与旧版本更新链预检
+  sdv-dev publish [<ModDir>] --changelog ""修复姜岛水面着色器 UV；优化日落色温""
+  sdv-dev publish [<ModDir>] --changelog-file CHANGELOG_4.1.0.md [--description ""Natural lighting & water shader""]
+
+完整闭环与参数说明：
+  1. 自动执行 `build + check + pack`（纯 ASCII 英文顶层目录 `.zip`，剔除 `.cs`/`.fx`/`.pdb`/`config.json`）；
+  2. 自动读取 `manifest.json` 中的 `""UpdateKeys"": [""Nexus:56176""]` 与 `""Version""`，向官方 API v3 换取全局 `mod_id` 并自动定位 `main` 主文件更新链 `file_id`（无需手动查 `file_id`；若远端版本已相同则默认拦截防重传，可用 `--force` 覆盖）；
+  3. 走 S3 预签名分片直传 -> `finalise` -> 轮询 `available` -> 发布新文件版本，默认开启归档旧版（`--no-archive` 可关闭）并同步更新模组主页版本号（`--no-update-version` 可关闭）；
+  4. 若传入 `--changelog` (`-m`) 或 `--changelog-file` (`-F`)，自动追加至 N 网 Logs 更新日志页；`--description` (`-d`) 为文件卡片简述（官方上限 255 字符）；支持 `--category main|optional|miscellaneous` 与 `--new-file`。");
                     break;
 
                 case "sprite":
@@ -3018,50 +3158,80 @@ OPTIONS:
 
         private static readonly HashSet<string> GlobalKnownOptions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "--ab", "--ab-compare", "--ab-toggle", "--action", "--add-item", "--advance-days", "--aim-tile", "--all-mods", "--allow-events", "--asm", "--asset", "--assets", "--at", "--author", "--auto-crop",
-            "--background", "--both", "--burst", "--button", "--cat", "--cell", "--clear", "--click", "--close", "--code", "--code-b64", "--cold", "--config", "--context", "--cp", "--cp-trace", "--crop",
-            "--day", "--days", "--db", "--debug-overlay", "--debug", "--defines", "--deploy", "--docs-only", "--docs-out", "--drop-in", "--dropin",
-            "--entry", "--export", "--extra-mods", "--facing-up", "--facing", "--file", "--focus", "--force", "--friendship", "--full-mods", "--full",
-            "--game-path", "--gamepad", "--get", "--github", "--give", "--godmode", "--grep", "--grid", "--headless", "--heal", "--help", "--hide", "--hide-console", "--hold", "--hover", "--id", "--il", "--include-back", "--instructions", "--interval-ms", "--interval-ticks", "--invincible", "--isolated",
-            "--json", "--keep-events", "--keep-seen", "--keep-window", "--key", "--keys", "--kind", "--layer", "--level", "--limit", "--lines", "--list-assets", "--list",
-            "--mail", "--match", "--min-version", "--mod", "--mode", "--mods-path", "--money", "--move", "--ms", "--name", "--near", "--new-test-save",
-            "--no-back", "--no-bbox", "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save", "--no-window", "--off", "--offline", "--optional",
+            "--ab", "--ab-compare", "--ab-toggle", "--action", "--add-item", "--advance-days", "--aim-tile", "--all-mods", "--allow-events", "--api-base", "--api-key", "--asm", "--asset", "--assets", "--at", "--author", "--auto-crop",
+            "--background", "--both", "--burst", "--button", "--cat", "--category", "--cell", "--changelog", "--changelog-file", "--clear", "--clear-key", "--click", "--close", "--code", "--code-b64", "--cold", "--config", "--context", "--cp", "--cp-trace", "--crop",
+            "--day", "--days", "--db", "--debug-overlay", "--debug", "--defines", "--deploy", "--description", "--docs-only", "--docs-out", "--drop-in", "--dropin", "--dry-run",
+            "--entry", "--export", "--extra-mods", "--facing-up", "--facing", "--file", "--file-id", "--file-name", "--focus", "--force", "--friendship", "--full-mods", "--full",
+            "--game-domain", "--game-path", "--gamepad", "--get", "--github", "--give", "--godmode", "--grep", "--grid", "--headless", "--heal", "--help", "--hide", "--hide-console", "--hold", "--hover", "--id", "--il", "--include-back", "--instructions", "--interval-ms", "--interval-ticks", "--invincible", "--isolated",
+            "--json", "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key", "--key-status", "--keys", "--kind", "--layer", "--level", "--limit", "--lines", "--list-assets", "--list",
+            "--mail", "--match", "--min-version", "--mod", "--mode", "--mods-path", "--money", "--move", "--ms", "--name", "--near", "--new-file", "--new-test-save", "--nexus-id",
+            "--no-archive", "--no-back", "--no-bbox", "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save", "--no-update-version", "--no-window", "--off", "--offline", "--optional",
             "--out", "--output", "--pan", "--pan-test", "--place", "--power", "--prefab", "--preset", "--press", "--profile", "--project", "--rect", "--refill", "--reload-map",
             "--reset", "--reset-test-world", "--response", "--right-click", "--same-desktop", "--save", "--scale", "--screen", "--script-b64", "--script", "--scroll", "--search",
-            "--season", "--seconds", "--set", "--settle-ticks", "--show", "--show-console", "--show-paths", "--single-target", "--size", "--skip-check", "--skip-events", "--skip", "--spec", "--speed", "--status", "--stdin", "--step",
+            "--season", "--seconds", "--set", "--set-key", "--settle-ticks", "--show", "--show-console", "--show-paths", "--single-target", "--size", "--skip-check", "--skip-events", "--skip", "--spec", "--speed", "--status", "--stdin", "--step",
             "--tail", "--tap", "--target", "--test-world", "--theme", "--ticks", "--tile-size", "--time", "--timeout", "--tool", "--top", "--tour", "--trace",
-            "--ui", "--ui-overlay", "--unpack", "--until-ready", "--use-tool", "--visible", "--weather", "--with-mods", "--xy", "--year", "--zoom",
-            "-a", "-c", "-C", "-d", "-e", "-f", "-g", "-h", "-k", "-l", "-m", "-n", "-o", "-p", "-r", "-s", "-t", "-w", "-y", "-z", "-"
+            "--ui", "--ui-overlay", "--unpack", "--until-ready", "--use-tool", "--version", "--visible", "--weather", "--with-mods", "--xy", "--year", "--zip", "--zoom",
+            "-a", "-c", "-C", "-d", "-e", "-f", "-F", "-g", "-h", "-k", "-l", "-m", "-n", "-o", "-p", "-r", "-s", "-t", "-w", "-y", "-z", "-"
+        };
+
+        // 纯布尔开关集合（其余出现在 GlobalKnownOptions 中的选项均携带后置参数值，校验时需跳过其紧跟的值参数，防止 `--changelog "- Fixed..."` 或 `-c "-x"` 被误判为未知开关）
+        private static readonly HashSet<string> GlobalPureBooleanFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "--all-mods", "--allow-events", "--auto-crop", "--background", "--both", "--clear", "--clear-key", "--close",
+            "--cold", "--cp-trace", "--debug", "--debug-overlay", "--deploy", "--docs-only", "--dry-run", "--facing-up",
+            "--focus", "--force", "--full", "--full-mods", "--godmode", "--grid", "--headless", "--heal", "--help", "-h",
+            "--hide", "--hide-console", "--il", "--include-back", "--instructions", "--isolated", "--json",
+            "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key-status",
+            "--list", "--list-assets", "--new-file", "--new-test-save", "--no-archive", "--no-back", "--no-bbox",
+            "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save",
+            "--no-update-version", "--no-window", "--off", "--offline", "--optional", "--pan-test", "--refill",
+            "--reload-map", "--reset", "--reset-test-world", "--same-desktop", "--save", "--show", "--show-console",
+            "--show-paths", "--single-target", "--skip", "--skip-check", "--skip-events", "--status", "--stdin",
+            "--step", "--test-world", "--trace", "--ui", "--ui-overlay", "--unpack", "--until-ready", "--visible"
         };
 
         private static void ValidateNoUnknownGlobalFlags(string cmd, string[] args)
         {
-            foreach (var a in args)
+            for (int i = 0; i < args.Length; i++)
             {
-                if (!a.StartsWith("-", StringComparison.Ordinal) || a.Length == 1)
+                string a = args[i];
+                if (!a.StartsWith("-", StringComparison.Ordinal) || a.Length == 1 || char.IsWhiteSpace(a[1]))
                     continue;
                 // Allow negative numbers like `-100` or `-4`
                 if (double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
                     continue;
                 if (!GlobalKnownOptions.Contains(a))
                     throw new ArgumentException($"Unknown option `{a}` for `sdv-dev {cmd}`. Run `sdv-dev {cmd} --help` to view valid options.");
+
+                // 若该选项携带参数值且下一个 token 不是已知长开关（如 `--changelog "- Fixed..."`），跳过其值 token
+                if (!GlobalPureBooleanFlags.Contains(a) && i + 1 < args.Length && !GlobalKnownOptions.Contains(args[i + 1]))
+                {
+                    i++;
+                }
             }
         }
 
         private static void EnsureCommandOptions(string cmd, string[] args, string[] valueOptions, params string[] booleanFlags)
         {
+            var valSet = new HashSet<string>(valueOptions, StringComparer.OrdinalIgnoreCase);
             var allowed = new HashSet<string>(valueOptions, StringComparer.OrdinalIgnoreCase);
             foreach (var bf in booleanFlags)
                 allowed.Add(bf);
 
-            foreach (var a in args)
+            for (int i = 0; i < args.Length; i++)
             {
-                if (!a.StartsWith("-", StringComparison.Ordinal) || a.Length == 1)
+                string a = args[i];
+                if (!a.StartsWith("-", StringComparison.Ordinal) || a.Length == 1 || char.IsWhiteSpace(a[1]))
                     continue;
                 if (double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
                     continue;
                 if (!allowed.Contains(a))
                     throw new ArgumentException($"Option `{a}` is not supported by `sdv-dev {cmd}`. Run `sdv-dev {cmd} --help` to view valid options.");
+
+                if (valSet.Contains(a) && i + 1 < args.Length && !allowed.Contains(args[i + 1]))
+                {
+                    i++;
+                }
             }
         }
 

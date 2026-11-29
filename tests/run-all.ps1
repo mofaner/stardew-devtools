@@ -622,6 +622,195 @@ namespace RenderPitfallMod
     Pass-Step "Built-in .fx -> .mgfxo OpenGL shader compiler & Roslyn MonoGame/SMAPI rendering checks"
 
     # ------------------------------------------------------------------
+    # 6.8. Nexus Mods Official Upload API v3 (`sdv-dev publish`) End-to-End Mock Server Verification
+    # ------------------------------------------------------------------
+    $nexusModDir = Join-Path $workRoot "LuminaMockMod"
+    New-Item -ItemType Directory -Path $nexusModDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $nexusModDir "manifest.json"), @'
+{
+  "Name": "Lumina Valley (流光星露·自然光影与水体)",
+  "Author": "Tester",
+  "Version": "4.1.0",
+  "UniqueID": "Tester.LuminaValley",
+  "MinimumApiVersion": "4.0.0",
+  "ContentPackFor": { "UniqueID": "Pathoschild.ContentPatcher" },
+  "UpdateKeys": [ "Nexus:56176" ]
+}
+'@, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $nexusModDir "content.json"), '{"Format":"2.4.0","Changes":[]}', [System.Text.UTF8Encoding]::new($false))
+
+    # Spin up a pure C# background HttpListener speaking exact Nexus Mods API v3 + S3 Presigned Multipart Upload!
+    if (-not ("MockNexusV3TestServer" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+public sealed class MockNexusV3TestServer : IDisposable
+{
+    private readonly HttpListener _listener = new HttpListener();
+    private readonly Thread _thread;
+    public int Port { get; private set; }
+    public int UploadedBytes { get; private set; }
+    public string CompletedXml { get; private set; } = "";
+    public string VersionPayload { get; private set; } = "";
+    public string ChangelogPayload { get; private set; } = "";
+
+    public MockNexusV3TestServer()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        Port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        _listener.Prefixes.Add("http://127.0.0.1:" + Port + "/");
+        _listener.Start();
+        _thread = new Thread(Loop) { IsBackground = true };
+        _thread.Start();
+    }
+
+    private void Loop()
+    {
+        while (_listener.IsListening)
+        {
+            HttpListenerContext ctx;
+            try { ctx = _listener.GetContext(); }
+            catch { break; }
+
+            try
+            {
+                var req = ctx.Request;
+                var res = ctx.Response;
+                string path = req.Url.AbsolutePath;
+                string method = req.HttpMethod;
+
+                byte[] bodyBytes = Array.Empty<byte>();
+                if (req.HasEntityBody)
+                {
+                    using (var ms = new MemoryStream())
+                    {
+                        req.InputStream.CopyTo(ms);
+                        bodyBytes = ms.ToArray();
+                    }
+                }
+                string bodyText = Encoding.UTF8.GetString(bodyBytes);
+                int status = 200;
+                string respJson = "";
+
+                if (method == "GET" && path == "/v3/games/stardewvalley/mods/56176")
+                {
+                    respJson = "{\"data\":{\"id\":\"mod_uuid_56176\",\"game_scoped_id\":\"56176\",\"name\":\"Lumina Valley\",\"version\":\"4.0.0\",\"status\":\"published\",\"main_file_version\":{\"id\":\"ver_old_400\",\"game_scoped_id\":\"99001\",\"is_primary\":true}}}";
+                }
+                else if (method == "GET" && path == "/v3/mod-file-versions/ver_old_400")
+                {
+                    respJson = "{\"data\":{\"id\":\"ver_old_400\",\"version\":\"4.0.0\",\"name\":\"Lumina Valley 4.0.0\",\"file\":{\"id\":\"file_chain_888\",\"name\":\"Lumina Valley 4.0.0\"}}}";
+                }
+                else if (method == "POST" && path == "/v3/uploads/multipart")
+                {
+                    status = 201;
+                    respJson = "{\"data\":{\"id\":\"up_uuid_123\",\"part_size_bytes\":5242880,\"part_presigned_urls\":[\"http://127.0.0.1:" + Port + "/s3/part1\"],\"complete_presigned_url\":\"http://127.0.0.1:" + Port + "/s3/complete\"}}";
+                }
+                else if (method == "PUT" && path == "/s3/part1")
+                {
+                    UploadedBytes = bodyBytes.Length;
+                    res.Headers.Add("ETag", "\"etag_chunk_001\"");
+                }
+                else if (method == "POST" && path == "/s3/complete")
+                {
+                    CompletedXml = bodyText;
+                    respJson = "<CompleteMultipartUploadResult/>";
+                }
+                else if (method == "POST" && path == "/v3/uploads/up_uuid_123/finalise")
+                {
+                    respJson = "{\"data\":{\"id\":\"up_uuid_123\",\"state\":\"processing\"}}";
+                }
+                else if (method == "GET" && path == "/v3/uploads/up_uuid_123")
+                {
+                    respJson = "{\"data\":{\"id\":\"up_uuid_123\",\"state\":\"available\"}}";
+                }
+                else if (method == "POST" && path == "/v3/mod-files/file_chain_888/versions")
+                {
+                    VersionPayload = bodyText;
+                    status = 201;
+                    respJson = "{\"data\":{\"file\":{\"id\":\"file_chain_888\"},\"version\":{\"id\":\"ver_new_410\",\"position\":\"2\"}}}";
+                }
+                else if (method == "POST" && path == "/v3/mods/mod_uuid_56176/changelogs")
+                {
+                    ChangelogPayload = bodyText;
+                    status = 201;
+                    respJson = "{\"data\":{\"version\":\"4.1.0\",\"changelog\":\"ok\"}}";
+                }
+                else
+                {
+                    status = 404;
+                    respJson = "{\"title\":\"Not Found\"}";
+                }
+
+                res.StatusCode = status;
+                if (!string.IsNullOrEmpty(respJson))
+                {
+                    byte[] outBuf = Encoding.UTF8.GetBytes(respJson);
+                    res.ContentType = "application/json";
+                    res.ContentLength64 = outBuf.Length;
+                    res.OutputStream.Write(outBuf, 0, outBuf.Length);
+                }
+                res.Close();
+            }
+            catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        try { _listener.Stop(); _listener.Close(); } catch { }
+    }
+}
+'@
+    }
+
+    $mockSrv = [MockNexusV3TestServer]::new()
+    $mockPort = $mockSrv.Port
+
+    try {
+        # 1) Dry-run verification + pure-ASCII archive folder extraction (`Lumina Valley (流光星露...)` -> `Lumina Valley`)!
+        $dryPub = Invoke-SdvRaw @('publish', $nexusModDir, '--api-key', 'mock_pat_key_999', '--api-base', "http://127.0.0.1:$mockPort/v3", '--dry-run')
+        Assert-True ($dryPub.Code -eq 0) "sdv-dev publish --dry-run succeeded: $($dryPub.Text)"
+        $dryObj = $dryPub.Text | ConvertFrom-Json
+        Assert-True ($dryObj.Package.ArchiveRootFolder -eq 'Lumina Valley') "Pack stripped CJK subtitle to pure ASCII folder 'Lumina Valley' (got '$($dryObj.Package.ArchiveRootFolder)')"
+        Assert-True ($dryObj.TargetFileId -eq 'file_chain_888' -and $dryObj.PreviousFileVersion -eq '4.0.0') "Auto-resolved main file update chain file_id=file_chain_888 without manual config"
+        Assert-True ($dryObj.DisplayFileName -eq 'Lumina Valley 4.1.0') "Auto-bumped display file name 4.0.0 -> 4.1.0"
+
+        # 2) Duplicate version guard: attempting to publish 4.0.0 without --force must abort BEFORE uploading!
+        $dupPub = Invoke-SdvRaw @('publish', $nexusModDir, '--version', '4.0.0', '--api-key', 'mock_pat_key_999', '--api-base', "http://127.0.0.1:$mockPort/v3")
+        Assert-True ($dupPub.Code -ne 0) "Duplicate version 4.0.0 blocked before upload"
+        Assert-True ([int]$mockSrv.UploadedBytes -eq 0) "Zero bytes uploaded when duplicate version blocked"
+
+        # 3) Full 1 -> N publish with S3 multipart upload, archive old version, update mod version, and changelog!
+        $realPub = Invoke-SdvRaw @(
+            'publish', $nexusModDir,
+            '--api-key', 'mock_pat_key_999',
+            '--api-base', "http://127.0.0.1:$mockPort/v3",
+            '--description', 'Natural lighting and water shader update.',
+            '--changelog', '- Fixed Ginger Island water UV`n- Improved sunset warmth'
+        )
+        Assert-True ($realPub.Code -eq 0) "Full sdv-dev publish v3 pipeline succeeded: $($realPub.Text)"
+        $realPubObj = $realPub.Text | ConvertFrom-Json
+        Assert-True ($realPubObj.CreatedVersionId -eq 'ver_new_410' -and $realPubObj.ChangelogSubmitted -eq $true -and $realPubObj.ArchivedPreviousFile -eq $true) "Publish created ver_new_410, archived 4.0.0, and submitted changelog"
+        Assert-True ([int]$mockSrv.UploadedBytes -gt 100) "S3 PUT uploaded $($mockSrv.UploadedBytes) zip bytes"
+        Assert-Contains $mockSrv.CompletedXml '<ETag>etag_chunk_001</ETag>' "S3 CompleteMultipartUpload XML stripped quotes from ETag"
+        Assert-Contains $mockSrv.VersionPayload '"archive_existing_file":true' "Version payload enabled archive_existing_file"
+        Assert-Contains $mockSrv.VersionPayload '"update_mod_version":true' "Version payload enabled update_mod_version"
+        Assert-Contains $mockSrv.ChangelogPayload '"version":"4.1.0"' "Changelog posted to /v3/mods/{global_id}/changelogs"
+    }
+    finally {
+        $mockSrv.Dispose()
+    }
+    Pass-Step "Nexus Mods Upload API v3 (sdv-dev publish) ASCII pack, auto file_id chain, S3 multipart, archive & changelog"
+
+    # ------------------------------------------------------------------
     # 7. Live End-to-End SMAPI Integration Suite (-IncludeLive)
     # ------------------------------------------------------------------
     if ($IncludeLive) {

@@ -64,7 +64,8 @@ namespace SdvKb.Build
             string modDir,
             string gamePath,
             string? explicitOutZip = null,
-            bool skipStaticCheck = false)
+            bool skipStaticCheck = false,
+            bool forceAsciiFolder = true)
         {
             string fullModDir = Path.GetFullPath(modDir);
             if (!Directory.Exists(fullModDir))
@@ -140,7 +141,9 @@ namespace SdvKb.Build
                 }
             }
 
-            string cleanFolder = SanitizeFileName(modName);
+            string cleanFolder = forceAsciiFolder
+                ? ResolveAsciiArchiveFolderName(modName, uniqueId, fullModDir)
+                : SanitizeFileName(modName);
             if (string.IsNullOrWhiteSpace(cleanFolder))
                 cleanFolder = SanitizeFileName(uniqueId);
 
@@ -240,6 +243,50 @@ namespace SdvKb.Build
 
                 CollectPackableFiles(modRoot, sub, archiveRootName, outputZipFullPath, dest);
             }
+        }
+
+        /// <summary>
+        /// 为 Nexus Mods / Vortex / 跨平台玩家生成纯 ASCII 英文压缩包顶层目录名：
+        /// 例如 `"Lumina Valley (流光星露·自然光影与水体)"` -> 提取英文前缀 `"Lumina Valley"`；
+        /// 若 `Name` 为纯中文（如 `"流光星露"`），自动取 `UniqueID` 后半段 `"LuminaValley"`，彻底杜绝海外系统解压乱码。
+        /// </summary>
+        public static string ResolveAsciiArchiveFolderName(string modName, string uniqueId, string fullModDir)
+        {
+            string asciiFromName = ExtractCleanAsciiTitle(modName);
+            if (asciiFromName.Length >= 3)
+                return asciiFromName;
+
+            if (!string.IsNullOrWhiteSpace(uniqueId))
+            {
+                int dot = uniqueId.LastIndexOf('.');
+                string tail = dot >= 0 && dot < uniqueId.Length - 1 ? uniqueId.Substring(dot + 1) : uniqueId;
+                string asciiTail = ExtractCleanAsciiTitle(tail);
+                if (asciiTail.Length >= 2)
+                    return asciiTail;
+            }
+
+            string dirLeaf = ExtractCleanAsciiTitle(Path.GetFileName(fullModDir.TrimEnd('\\', '/')));
+            return dirLeaf.Length >= 2 ? dirLeaf : "StardewMod";
+        }
+
+        private static string ExtractCleanAsciiTitle(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return string.Empty;
+
+            // 先剥离带非 ASCII 字符的括号副标题，如 `(流光星露...)` 或 `（中文说明）`
+            string noParens = Regex.Replace(raw, @"[\(\[\{（【][^)\]\}）】]*[^\x00-\x7F][^)\]\}）】]*[\)\]\}）】]", " ");
+            var sb = new System.Text.StringBuilder(noParens.Length);
+            foreach (char ch in noParens)
+            {
+                if (ch >= 32 && ch <= 126 && "<>:\"/\\|?*".IndexOf(ch) < 0)
+                    sb.Append(ch);
+                else
+                    sb.Append(' ');
+            }
+
+            string collapsed = Regex.Replace(sb.ToString(), @"\s+", " ").Trim(' ', '-', '_', '.', '(', ')', '[', ']');
+            return collapsed;
         }
 
         private static string SanitizeFileName(string raw)

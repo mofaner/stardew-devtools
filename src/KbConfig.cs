@@ -12,6 +12,7 @@ namespace SdvKb
     {
         public string GamePath { get; set; } = string.Empty;
         public string DbPath { get; set; } = string.Empty;
+        public string? NexusApiKey { get; set; }
 
         public static string DataDir
         {
@@ -98,19 +99,27 @@ namespace SdvKb
                     dbToPersist = DbPath;
                 }
             }
-            else if (File.Exists(ConfigFilePath))
+            string? keyToPersist = NexusApiKey;
+            if (File.Exists(ConfigFilePath))
             {
-                // Preserve any existing valid custom DB path, but never write transient `--db` or co-located paths!
+                // Preserve any existing valid custom DB path or saved NexusApiKey, never writing transient `--db` or co-located paths!
                 try
                 {
                     var prev = JsonSerializer.Deserialize<KbConfig>(File.ReadAllText(ConfigFilePath));
-                    if (prev != null && !string.IsNullOrWhiteSpace(prev.DbPath) && File.Exists(prev.DbPath))
+                    if (prev != null)
                     {
-                        string prevFull = Path.GetFullPath(prev.DbPath);
-                        if (!prevFull.Equals(Path.GetFullPath(CoLocatedDbPath), StringComparison.OrdinalIgnoreCase) &&
-                            !prevFull.Equals(Path.GetFullPath(UserShareDbPath), StringComparison.OrdinalIgnoreCase))
+                        if (!persistDbPath && !string.IsNullOrWhiteSpace(prev.DbPath) && File.Exists(prev.DbPath))
                         {
-                            dbToPersist = prev.DbPath;
+                            string prevFull = Path.GetFullPath(prev.DbPath);
+                            if (!prevFull.Equals(Path.GetFullPath(CoLocatedDbPath), StringComparison.OrdinalIgnoreCase) &&
+                                !prevFull.Equals(Path.GetFullPath(UserShareDbPath), StringComparison.OrdinalIgnoreCase))
+                            {
+                                dbToPersist = prev.DbPath;
+                            }
+                        }
+                        if (string.IsNullOrWhiteSpace(keyToPersist) && !string.IsNullOrWhiteSpace(prev.NexusApiKey))
+                        {
+                            keyToPersist = prev.NexusApiKey;
                         }
                     }
                 }
@@ -120,10 +129,59 @@ namespace SdvKb
             var toWrite = new KbConfig
             {
                 GamePath = GamePath,
-                DbPath = dbToPersist
+                DbPath = dbToPersist,
+                NexusApiKey = string.IsNullOrWhiteSpace(keyToPersist) ? null : keyToPersist!.Trim()
             };
-            var opts = new JsonSerializerOptions { WriteIndented = true };
+            var opts = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+            };
             File.WriteAllText(ConfigFilePath, JsonSerializer.Serialize(toWrite, opts));
+        }
+
+        public static void SaveNexusApiKey(string? apiKey)
+        {
+            var cfg = Load();
+            cfg.NexusApiKey = string.IsNullOrWhiteSpace(apiKey) ? null : apiKey!.Trim();
+            if (string.IsNullOrWhiteSpace(apiKey) && File.Exists(ConfigFilePath))
+            {
+                // Explicit clear (`--clear-key`)
+                var toWrite = new KbConfig
+                {
+                    GamePath = cfg.GamePath,
+                    DbPath = string.Empty,
+                    NexusApiKey = null
+                };
+                var opts = new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+                };
+                File.WriteAllText(ConfigFilePath, JsonSerializer.Serialize(toWrite, opts));
+                return;
+            }
+            cfg.Save(persistDbPath: false);
+        }
+
+        public static (string? ApiKey, string Source) ResolveNexusApiKey(string? explicitCliKey = null)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitCliKey))
+                return (explicitCliKey!.Trim(), "cli:--api-key");
+
+            string? env1 = Environment.GetEnvironmentVariable("NEXUS_API_KEY");
+            if (!string.IsNullOrWhiteSpace(env1))
+                return (env1!.Trim(), "env:NEXUS_API_KEY");
+
+            string? env2 = Environment.GetEnvironmentVariable("NEXUSMODS_API_KEY");
+            if (!string.IsNullOrWhiteSpace(env2))
+                return (env2!.Trim(), "env:NEXUSMODS_API_KEY");
+
+            var cfg = Load();
+            if (!string.IsNullOrWhiteSpace(cfg.NexusApiKey))
+                return (cfg.NexusApiKey!.Trim(), "config.json");
+
+            return (null, "none");
         }
 
         public static string? AutoDetectGamePath()
