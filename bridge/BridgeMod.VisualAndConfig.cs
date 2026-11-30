@@ -1003,139 +1003,6 @@ namespace SdvDevBridge
             }
         }
 
-        /// <summary>
-        /// 免重启热刷 C# 模组中的 `.mgfxo` 着色器 (`Effect`) 实例。
-        ///
-        /// 【当初为什么要写这个功能】：
-        /// 调试 HLSL 水面波纹/高光提取时，往往只改了 `.fx` 文件而没改 C# 逻辑。如果重启游戏要等 6~10 秒还会打断当前站位，
-        /// 而单纯把新 `.mgfxo` 拷进 `Mods/` 不会自动更新模组内存里已 `new Effect(...)` 的实例。
-        /// 因此这里同时支持两层热刷：
-        ///   1. 若模组（或其子渲染器）定义了 `ReloadShaders()` / `ReloadEffects()` / `OnAssetsReloaded()` 无参方法，优先调用；
-        ///   2. 若模组没写专用钩子，自动扫描 `ModEntry` 及其本程序集子渲染器字段上的 `Effect` 成员，按文件名匹配（或唯一 `.mgfxo`）
-        ///      直接在主线程 `new Effect(GraphicsDevice, bytes)` 替换并释放旧实例，做到改完 `.fx` 0.2 秒热刷画面！
-        /// </summary>
-        private void HotReloadModShadersInMemory(IModInfo modInfo, JArray? compiledShaderRels, List<string> reloadedOut, out string? hookCalled)
-        {
-            hookCalled = null;
-            IMod? modInst = TryGetModInstance(modInfo);
-            string? modDir = TryGetModDirectoryPath(modInfo);
-            if (modInst == null || string.IsNullOrWhiteSpace(modDir) || !Directory.Exists(modDir))
-                return;
-
-            string[] hookNames = { "ReloadShaders", "ReloadEffects", "OnShadersReloaded", "OnAssetsReloaded", "ReloadAssets" };
-            const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
-
-            // 收集 ModEntry 本身 + 其持有的同程序集子模块实例（例如 WaterRenderer / LightingPipeline）
-            var targetObjects = CollectModOwnedInstances(modInst);
-            foreach (var obj in targetObjects)
-            {
-                foreach (var hName in hookNames)
-                {
-                    MethodInfo? m = obj.GetType().GetMethod(hName, Flags, null, Type.EmptyTypes, null);
-                    if (m != null)
-                    {
-                        m.Invoke(m.IsStatic ? null : obj, null);
-                        hookCalled = $"{obj.GetType().Name}.{m.Name}()";
-                        break;
-                    }
-                }
-                if (hookCalled != null)
-                    break;
-            }
-
-            // 查找模组目录下所有 `.mgfxo` 文件
-            var mgfxoFiles = Directory.GetFiles(modDir!, "*.mgfxo", SearchOption.AllDirectories);
-            if (mgfxoFiles.Length == 0 || hookCalled != null)
-                return;
-
-            GraphicsDevice gd = Game1.graphics.GraphicsDevice;
-            foreach (var obj in targetObjects)
-            {
-                Type t = obj.GetType();
-                foreach (var f in t.GetFields(Flags))
-                {
-                    if (!typeof(Effect).IsAssignableFrom(f.FieldType) || f.IsInitOnly && f.IsStatic)
-                        continue;
-                    string? matchedFile = MatchMgfxoForMemberName(f.Name, mgfxoFiles);
-                    if (matchedFile == null)
-                        continue;
-
-                    Effect? oldFx = f.GetValue(f.IsStatic ? null : obj) as Effect;
-                    Effect newFx = new Effect(gd, File.ReadAllBytes(matchedFile));
-                    f.SetValue(f.IsStatic ? null : obj, newFx);
-                    try { oldFx?.Dispose(); } catch { }
-                    reloadedOut.Add($"{t.Name}.{f.Name} <- {Path.GetFileName(matchedFile)}");
-                }
-
-                foreach (var p in t.GetProperties(Flags))
-                {
-                    if (!p.CanRead || !p.CanWrite || p.GetIndexParameters().Length > 0 || !typeof(Effect).IsAssignableFrom(p.PropertyType))
-                        continue;
-                    string? matchedFile = MatchMgfxoForMemberName(p.Name, mgfxoFiles);
-                    if (matchedFile == null)
-                        continue;
-
-                    bool isStatic = p.SetMethod?.IsStatic == true;
-                    Effect? oldFx = p.GetValue(isStatic ? null : obj) as Effect;
-                    Effect newFx = new Effect(gd, File.ReadAllBytes(matchedFile));
-                    p.SetValue(isStatic ? null : obj, newFx);
-                    try { oldFx?.Dispose(); } catch { }
-                    reloadedOut.Add($"{t.Name}.{p.Name} <- {Path.GetFileName(matchedFile)}");
-                }
-            }
-        }
-
-        private static List<object> CollectModOwnedInstances(IMod modInst)
-        {
-            var list = new List<object> { modInst };
-            Assembly modAsm = modInst.GetType().Assembly;
-            const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
-
-            foreach (var f in modInst.GetType().GetFields(Flags))
-            {
-                if (f.FieldType.Assembly != modAsm || f.FieldType.IsPrimitive || f.FieldType.IsEnum)
-                    continue;
-                try
-                {
-                    object? child = f.GetValue(f.IsStatic ? null : modInst);
-                    if (child != null && !list.Contains(child))
-                        list.Add(child);
-                }
-                catch { }
-            }
-            return list;
-        }
-
-        private static string? MatchMgfxoForMemberName(string memberName, string[] mgfxoFiles)
-        {
-            if (mgfxoFiles.Length == 1)
-                return mgfxoFiles[0];
-
-            string cleanMember = NormalizeShaderStem(memberName);
-            foreach (var f in mgfxoFiles)
-            {
-                string stem = NormalizeShaderStem(Path.GetFileNameWithoutExtension(f));
-                if (!string.IsNullOrEmpty(stem) && !string.IsNullOrEmpty(cleanMember) &&
-                    (cleanMember.Contains(stem, StringComparison.OrdinalIgnoreCase) ||
-                     stem.Contains(cleanMember, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return f;
-                }
-            }
-            return null;
-        }
-
-        private static string NormalizeShaderStem(string raw)
-        {
-            string s = raw.Trim('_');
-            foreach (var suffix in new[] { "Shader", "Effect", "Fx", "Pass" })
-            {
-                if (s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && s.Length > suffix.Length)
-                    s = s.Substring(0, s.Length - suffix.Length);
-            }
-            return s.Replace("_", "");
-        }
-
         private static void CopyAllWritableConfigMembers(object src, object dst)
         {
             Type t = src.GetType();
@@ -1753,6 +1620,12 @@ namespace SdvDevBridge
         private static extern bool GetWindowRect(IntPtr hWnd, out RECT_WIN lpRect);
 
         [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT_WIN lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("kernel32.dll")]
@@ -2002,6 +1875,8 @@ namespace SdvDevBridge
         /// 2. 玩家希望实机看画面时经常“只想看星露谷游戏画面、不想桌面上多弹一个黑乎乎的 SMAPI 控制台窗口”（`--no-console`）；
         /// 3. 运行中途想在“后台静默跑测试”和“切回桌面肉眼看效果”之间秒切（`sdv-dev window --show | --background | --hide-console`），无需重启游戏！
         /// </summary>
+        private bool _startupDisplayOverridesApplied;
+
         private void ApplyStartupWindowPolicy()
         {
             if (Environment.GetEnvironmentVariable("SDV_DEV_BACKGROUND") == "1")
@@ -2009,6 +1884,38 @@ namespace SdvDevBridge
 
             if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 return;
+
+            if (!_startupDisplayOverridesApplied && Game1.options != null && Game1.game1 != null)
+            {
+                string? envWinMode = Environment.GetEnvironmentVariable("SDV_DEV_WINDOW_MODE");
+                string? envMax = Environment.GetEnvironmentVariable("SDV_DEV_MAXIMIZE");
+                string? envVsync = Environment.GetEnvironmentVariable("SDV_DEV_VSYNC");
+                string? envSize = Environment.GetEnvironmentVariable("SDV_DEV_WINDOW_SIZE");
+
+                if (!string.IsNullOrWhiteSpace(envWinMode) || !string.IsNullOrWhiteSpace(envMax) ||
+                    !string.IsNullOrWhiteSpace(envVsync) || !string.IsNullOrWhiteSpace(envSize))
+                {
+                    _startupDisplayOverridesApplied = true;
+                    bool? parsedVsync = null;
+                    if (!string.IsNullOrWhiteSpace(envVsync))
+                    {
+                        string v = envVsync!.Trim().ToLowerInvariant();
+                        parsedVsync = v == "1" || v == "true" || v == "on";
+                    }
+                    int? reqW = null, reqH = null;
+                    if (!string.IsNullOrWhiteSpace(envSize))
+                    {
+                        var parts = envSize!.Split(new[] { 'x', 'X', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length == 2 && int.TryParse(parts[0], out int pw) && int.TryParse(parts[1], out int ph))
+                        {
+                            reqW = pw;
+                            reqH = ph;
+                        }
+                    }
+                    bool reqMax = envMax == "1" || string.Equals(envMax, "true", StringComparison.OrdinalIgnoreCase);
+                    ApplyDisplayModeMaximizeAndVsync(envWinMode, reqMax, parsedVsync, reqW, reqH, preserveStartupPrefsFile: true);
+                }
+            }
 
             if (_hiddenBackgroundWindow)
             {
@@ -2041,7 +1948,7 @@ namespace SdvDevBridge
                         ShowWindow(sdlHwnd, _launchNoFocus ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
                     }
 
-                    if (GetWindowRect(sdlHwnd, out var rect) && (rect.Left < -10000 || rect.Top < -10000))
+                    if (!IsZoomed(sdlHwnd) && GetWindowRect(sdlHwnd, out var rect) && (rect.Left < -10000 || rect.Top < -10000))
                     {
                         SetWindowPos(sdlHwnd, IntPtr.Zero, 80, 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                     }
@@ -2083,7 +1990,24 @@ namespace SdvDevBridge
             if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 return new JObject { ["ok"] = false, ["error"] = "window_control is only supported on Windows." };
 
-            string? mode = req.Value<string>("mode")?.Trim().ToLowerInvariant();
+            string? visibility = req.Value<string>("visibility")?.Trim().ToLowerInvariant();
+            string? rawMode = req.Value<string>("windowMode")?.Trim().ToLowerInvariant();
+            string? legacyMode = req.Value<string>("mode")?.Trim().ToLowerInvariant();
+
+            // 兼容旧协议 `mode: "background"|"show"` 与新协议 `windowMode: "windowed"|"borderless"|"fullscreen"`
+            if (string.IsNullOrEmpty(visibility) && (legacyMode == "background" || legacyMode == "hide" || legacyMode == "show" || legacyMode == "visible"))
+            {
+                visibility = legacyMode;
+            }
+            else if (string.IsNullOrEmpty(rawMode) && !string.IsNullOrEmpty(legacyMode))
+            {
+                rawMode = legacyMode;
+            }
+
+            bool maximize = req.Value<bool?>("maximize") == true;
+            bool? vsyncOpt = req.Value<bool?>("vsync");
+            int? reqWidth = req.Value<int?>("width");
+            int? reqHeight = req.Value<int?>("height");
             bool? hideConsoleOpt = req.Value<bool?>("hideConsole");
             bool focus = req.Value<bool?>("focus") == true;
 
@@ -2104,7 +2028,7 @@ namespace SdvDevBridge
             IntPtr conHwnd = GetConsoleWindow();
             IntPtr sdlHwnd = FindCurrentProcessSdlWindow();
 
-            if (mode == "background" || mode == "hide")
+            if (visibility == "background" || visibility == "hide")
             {
                 _hiddenBackgroundWindow = true;
                 Environment.SetEnvironmentVariable("SDV_DEV_BACKGROUND", "1");
@@ -2113,23 +2037,30 @@ namespace SdvDevBridge
                 if (sdlHwnd != IntPtr.Zero)
                     SetWindowPos(sdlHwnd, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            else if (mode == "show" || mode == "visible")
+            else if (visibility == "show" || visibility == "visible" || maximize || !string.IsNullOrEmpty(rawMode) || reqWidth.HasValue)
             {
-                _hiddenBackgroundWindow = false;
-                Environment.SetEnvironmentVariable("SDV_DEV_BACKGROUND", null);
-
-                if (conHwnd != IntPtr.Zero)
-                    ShowWindow(conHwnd, _hideConsoleOnly ? SW_HIDE : SW_SHOWNOACTIVATE);
-
-                if (sdlHwnd != IntPtr.Zero)
+                if (visibility == "show" || visibility == "visible" || maximize || rawMode == "fullscreen" || rawMode == "borderless")
                 {
-                    ShowWindow(sdlHwnd, focus ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
-                    if (GetWindowRect(sdlHwnd, out var rect) && (rect.Left < -10000 || rect.Top < -10000))
+                    _hiddenBackgroundWindow = false;
+                    Environment.SetEnvironmentVariable("SDV_DEV_BACKGROUND", null);
+                }
+
+                if (!_hiddenBackgroundWindow)
+                {
+                    if (conHwnd != IntPtr.Zero)
+                        ShowWindow(conHwnd, _hideConsoleOnly ? SW_HIDE : SW_SHOWNOACTIVATE);
+
+                    if (sdlHwnd != IntPtr.Zero)
                     {
-                        SetWindowPos(sdlHwnd, IntPtr.Zero, 80, 60, 0, 0, SWP_NOSIZE | (focus ? 0u : SWP_NOZORDER | SWP_NOACTIVATE) | SWP_SHOWWINDOW);
+                        if (!maximize)
+                            ShowWindow(sdlHwnd, focus ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
+                        if (!IsZoomed(sdlHwnd) && GetWindowRect(sdlHwnd, out var rect) && (rect.Left < -10000 || rect.Top < -10000))
+                        {
+                            SetWindowPos(sdlHwnd, IntPtr.Zero, 80, 60, 0, 0, SWP_NOSIZE | (focus ? 0u : SWP_NOZORDER | SWP_NOACTIVATE) | SWP_SHOWWINDOW);
+                        }
+                        if (focus)
+                            SetForegroundWindow(sdlHwnd);
                     }
-                    if (focus)
-                        SetForegroundWindow(sdlHwnd);
                 }
             }
             else if (hideConsoleOpt.HasValue && conHwnd != IntPtr.Zero)
@@ -2139,11 +2070,213 @@ namespace SdvDevBridge
                     ShowWindow(conHwnd, _hideConsoleOnly ? SW_HIDE : SW_SHOWNOACTIVATE);
             }
 
+            if (!string.IsNullOrEmpty(rawMode) || maximize || vsyncOpt.HasValue || (reqWidth.HasValue && reqHeight.HasValue))
+            {
+                ApplyDisplayModeMaximizeAndVsync(rawMode, maximize, vsyncOpt, reqWidth, reqHeight, preserveStartupPrefsFile: true);
+                if (focus)
+                {
+                    sdlHwnd = FindCurrentProcessSdlWindow();
+                    if (sdlHwnd != IntPtr.Zero)
+                        SetForegroundWindow(sdlHwnd);
+                }
+                if (_hiddenBackgroundWindow)
+                    ApplyBackgroundWindowModeIfRequested();
+            }
+
             var state = InspectCurrentWindowState();
             state["ok"] = true;
             state["backgroundMode"] = _hiddenBackgroundWindow;
             state["hideConsole"] = _hideConsoleOnly;
             return state;
+        }
+
+        /// <summary>
+        /// 在主线程同一帧内原子同步窗口模式（有边框/无边框/独占全屏）、工作区最大化 (`SW_MAXIMIZE`)、分辨率与垂直同步 (`VSync`)，
+        /// 同时自动备份并还原 `%APPDATA%\StardewValley\startup_preferences`，避免自动化压测污染玩家个人启动偏好！
+        /// </summary>
+        private void ApplyDisplayModeMaximizeAndVsync(
+            string? requestedMode,
+            bool maximize,
+            bool? vsyncOpt,
+            int? reqWidth,
+            int? reqHeight,
+            bool preserveStartupPrefsFile)
+        {
+            if (Game1.options == null || Game1.game1 == null)
+                return;
+
+            const int SW_MAXIMIZE = 3;
+            const int SW_RESTORE = 9;
+
+            string prefsPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "StardewValley",
+                "startup_preferences");
+            byte[]? origPrefsBytes = null;
+            bool hadOrigPrefs = false;
+            if (preserveStartupPrefsFile)
+            {
+                try
+                {
+                    if (File.Exists(prefsPath))
+                    {
+                        origPrefsBytes = File.ReadAllBytes(prefsPath);
+                        hadOrigPrefs = true;
+                    }
+                }
+                catch { }
+            }
+
+            try
+            {
+                // 若请求有边框工作区最大化 (`--maximize`) 且未显式指定模式，而当前正处于无边框/全屏，先自动退回有边框窗口模式以保留标题栏与系统任务栏
+                string? normMode = requestedMode?.Trim().ToLowerInvariant();
+                if (maximize && string.IsNullOrEmpty(normMode))
+                {
+                    bool curBorderless = Game1.options.isCurrentlyWindowedBorderless();
+                    bool curFullscreen = !curBorderless && (Game1.graphics?.IsFullScreen == true);
+                    if (curBorderless || curFullscreen)
+                        normMode = "windowed";
+                }
+
+                if (!string.IsNullOrEmpty(normMode))
+                {
+                    switch (normMode)
+                    {
+                        case "windowed" or "window":
+                            Game1.options.setWindowedOption("Windowed");
+                            break;
+                        case "borderless" or "windowed_borderless" or "windowed-borderless":
+                            Game1.options.setWindowedOption("Windowed Borderless");
+                            break;
+                        case "fullscreen" or "exclusive":
+                            Game1.options.setWindowedOption("Fullscreen");
+                            break;
+                    }
+                }
+
+                if (vsyncOpt.HasValue)
+                {
+                    Game1.options.vsyncEnabled = vsyncOpt.Value;
+                    var runnerGdm = TryGetRunnerGraphicsDeviceManager();
+                    if (runnerGdm != null)
+                        runnerGdm.SynchronizeWithVerticalRetrace = vsyncOpt.Value;
+                    if (Game1.graphics != null)
+                        Game1.graphics.SynchronizeWithVerticalRetrace = vsyncOpt.Value;
+                }
+
+                IntPtr sdlHwnd = FindCurrentProcessSdlWindow();
+
+                if (maximize && !_hiddenBackgroundWindow && sdlHwnd != IntPtr.Zero)
+                {
+                    ShowWindow(sdlHwnd, SW_MAXIMIZE);
+                    int cw = Game1.graphics?.PreferredBackBufferWidth ?? 1280;
+                    int ch = Game1.graphics?.PreferredBackBufferHeight ?? 720;
+                    if (GetClientRect(sdlHwnd, out var cr) && (cr.Right - cr.Left) >= 640 && (cr.Bottom - cr.Top) >= 480)
+                    {
+                        cw = cr.Right - cr.Left;
+                        ch = cr.Bottom - cr.Top;
+                    }
+
+                    Game1.options.preferredResolutionX = cw;
+                    Game1.options.preferredResolutionY = ch;
+                    ApplyBackBufferAndRebuildScreens(cw, ch);
+
+                    // `graphics.ApplyChanges()` 在部分 SDL2 驱动下可能将窗口重置回普通状态，复核一次确保维持工作区最大化
+                    sdlHwnd = FindCurrentProcessSdlWindow();
+                    if (sdlHwnd != IntPtr.Zero && !IsZoomed(sdlHwnd))
+                    {
+                        ShowWindow(sdlHwnd, SW_MAXIMIZE);
+                        if (GetClientRect(sdlHwnd, out var cr2) && (cr2.Right - cr2.Left) >= 640 && (cr2.Bottom - cr2.Top) >= 480 &&
+                            ((cr2.Right - cr2.Left) != cw || (cr2.Bottom - cr2.Top) != ch))
+                        {
+                            Game1.game1.Window_ClientSizeChanged(null!, EventArgs.Empty);
+                        }
+                    }
+                }
+                else if (reqWidth.HasValue && reqHeight.HasValue)
+                {
+                    if (sdlHwnd != IntPtr.Zero && IsZoomed(sdlHwnd))
+                        ShowWindow(sdlHwnd, SW_RESTORE);
+
+                    int w = Math.Max(1280, reqWidth.Value);
+                    int h = Math.Max(720, reqHeight.Value);
+                    Game1.options.preferredResolutionX = w;
+                    Game1.options.preferredResolutionY = h;
+                    ApplyBackBufferAndRebuildScreens(w, h);
+                }
+                else if (vsyncOpt.HasValue || !string.IsNullOrEmpty(normMode))
+                {
+                    int curW = Game1.game1.localMultiplayerWindow.Width > 0
+                        ? Game1.game1.localMultiplayerWindow.Width
+                        : (Game1.graphics?.PreferredBackBufferWidth ?? 1280);
+                    int curH = Game1.game1.localMultiplayerWindow.Height > 0
+                        ? Game1.game1.localMultiplayerWindow.Height
+                        : (Game1.graphics?.PreferredBackBufferHeight ?? 720);
+                    ApplyBackBufferAndRebuildScreens(Math.Max(1280, curW), Math.Max(720, curH));
+                }
+            }
+            finally
+            {
+                if (preserveStartupPrefsFile && hadOrigPrefs && origPrefsBytes != null)
+                {
+                    try { File.WriteAllBytes(prefsPath, origPrefsBytes); } catch { }
+                }
+            }
+        }
+
+        private static GraphicsDeviceManager? TryGetRunnerGraphicsDeviceManager()
+        {
+            if (GameRunner.instance != null)
+            {
+                const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                if (typeof(GameRunner).GetField("graphics", Flags)?.GetValue(GameRunner.instance) is GraphicsDeviceManager gdmField)
+                    return gdmField;
+                if (typeof(GameRunner).GetProperty("graphics", Flags)?.GetValue(GameRunner.instance) is GraphicsDeviceManager gdmProp)
+                    return gdmProp;
+            }
+            return Game1.graphics;
+        }
+
+        private static void ApplyBackBufferAndRebuildScreens(int width, int height)
+        {
+            if (GameRunner.instance != null && GameRunner.instance.gameInstances != null && GameRunner.instance.gameInstances.Count > 0)
+            {
+                var runnerGdm = TryGetRunnerGraphicsDeviceManager();
+                if (runnerGdm != null && Game1.options != null)
+                    runnerGdm.SynchronizeWithVerticalRetrace = Game1.options.vsyncEnabled;
+                if (Game1.graphics != null && Game1.options != null)
+                    Game1.graphics.SynchronizeWithVerticalRetrace = Game1.options.vsyncEnabled;
+
+                GameRunner.instance.ExecuteForInstances(inst =>
+                {
+                    inst.SetWindowSize(width, height);
+                });
+            }
+            else if (Game1.game1 != null)
+            {
+                Game1.game1.SetWindowSize(width, height);
+            }
+        }
+
+        internal static void GetDisplayModeAndVsyncSnapshot(
+            out string windowMode,
+            out bool vsyncEnabled,
+            out bool isFixedTimeStep,
+            out bool isWindowActive)
+        {
+            var runnerGdm = TryGetRunnerGraphicsDeviceManager();
+            bool isBorderless = Game1.options != null && Game1.options.isCurrentlyWindowedBorderless();
+            bool isFullscreen = !isBorderless && ((runnerGdm?.IsFullScreen ?? Game1.graphics?.IsFullScreen) == true);
+            windowMode = isBorderless ? "Borderless" : (isFullscreen ? "Fullscreen" : "Windowed");
+
+            bool optVsync = Game1.options?.vsyncEnabled ?? true;
+            vsyncEnabled = runnerGdm != null
+                ? runnerGdm.SynchronizeWithVerticalRetrace
+                : (Game1.graphics != null ? Game1.graphics.SynchronizeWithVerticalRetrace : optVsync);
+
+            isFixedTimeStep = GameRunner.instance?.IsFixedTimeStep ?? Game1.game1?.IsFixedTimeStep ?? true;
+            isWindowActive = (Game1.game1?.IsActive ?? false) || (GameRunner.instance?.IsActive ?? false);
         }
 
         private static IntPtr FindCurrentProcessSdlWindow()
@@ -2202,9 +2335,30 @@ namespace SdvDevBridge
                 bool onInteractiveDesktop = string.IsNullOrEmpty(desktopName) ||
                     string.Equals(desktopName, "Default", StringComparison.OrdinalIgnoreCase);
 
+                GetDisplayModeAndVsyncSnapshot(out string winMode, out bool vsyncOn, out bool fixedStep, out bool winActive);
+                string? clientSizeStr = null;
+                GraphicsDevice? gd = Game1.graphics?.GraphicsDevice;
+                if (gd != null)
+                {
+                    clientSizeStr = $"{gd.PresentationParameters.BackBufferWidth}x{gd.PresentationParameters.BackBufferHeight}";
+                }
+                else if (sdlHwnd != IntPtr.Zero && GetClientRect(sdlHwnd, out var cr) && cr.Right > cr.Left)
+                {
+                    clientSizeStr = $"{cr.Right - cr.Left}x{cr.Bottom - cr.Top}";
+                }
+
                 res["sdlHwnd"] = sdlHwnd != IntPtr.Zero ? $"0x{sdlHwnd.ToInt64():X}" : null;
                 res["windowVisible"] = sdlVisibleFlag && onScreenCoords && onInteractiveDesktop;
                 res["consoleVisible"] = conHwnd != IntPtr.Zero && IsWindowVisible(conHwnd) && onInteractiveDesktop;
+                res["windowMode"] = winMode;
+                res["windowMaximized"] = sdlHwnd != IntPtr.Zero && IsZoomed(sdlHwnd);
+                res["vsyncEnabled"] = vsyncOn;
+                res["isFixedTimeStep"] = fixedStep;
+                res["isWindowActive"] = winActive;
+                res["clientSize"] = clientSizeStr;
+                res["screenBuffer"] = Game1.game1?.screen != null && !Game1.game1.screen.IsDisposed
+                    ? $"{Game1.game1.screen.Width}x{Game1.game1.screen.Height}"
+                    : null;
                 res["windowBounds"] = boundsStr;
                 res["desktopName"] = desktopName;
                 res["onInteractiveDesktop"] = onInteractiveDesktop;

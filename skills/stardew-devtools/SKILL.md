@@ -10,4 +10,5 @@ description: 开发、调试或测试星露谷物语 (Stardew Valley 1.6) 模组
 3. **开发纪律与安全红线**：
    - **先查后写**：原版/SMAPI/MonoGame/xTile 接口、1.6 数据字段、音效与前置 API 一律先检索或反编译核实，不凭记忆硬写。
    - **先检后跑**：进档或热刷前先通过静态体检，实机验收后核查错误日志。
+   - **热更与性能签收纪律**：日常改 C# 方法/类或 `.fx` 着色器优先用 `sdv-dev reload` 零重启热更验证；用 `bench` 测帧率时须结合 `presentWaitMs`、`vsyncEnabled`、`windowMode` 与 `bottleneck` 区分 CPU 瓶颈与窗口 DWM/VSync 分频锁帧（可用 `window --maximize --vsync off` 排障）；若 `hotReloadGeneration > 0`，发版前最终性能数据须冷启动复核。
    - **会话与存档保护**：启动、重启或关闭前先跑 `sdv-dev live`，若存在 `bridgeConnected=false` 的玩家手动会话，未经授权严禁强关；严禁关闭 `steam.exe`；优先使用隔离环境与专属测试档，禁止污染玩家个人存档（真实存档破坏性验证后需不保存退回主菜单）。

@@ -109,6 +109,17 @@ namespace SdvDevBridge
             Resolving += OnResolving;
         }
 
+        protected override Assembly? Load(AssemblyName assemblyName)
+        {
+            // 若目标程序集已走过 Tier-2 热重挂载，必须在 `Load` 阶段优先返回新程序集；
+            // 否则返回 null 会让 CoreCLR 直接命中 `AssemblyLoadContext.Default` 里冷启动加载的旧版同名程序集，导致新增类型报 `TypeLoadException`。
+            Assembly? remounted = ModEntry.TryGetRemountedAssembly(assemblyName.Name);
+            if (remounted != null)
+                return remounted;
+
+            return null;
+        }
+
         private static Assembly? OnResolving(AssemblyLoadContext context, AssemblyName name)
         {
             return ModEntry.ResolveLatestActiveAssembly(name.Name);
@@ -1030,6 +1041,10 @@ namespace SdvDevBridge
                 ["idleTimeoutMinutes"] = _idleTimeoutMinutes > 0 && (_hiddenBackgroundWindow || _explicitIdleTimeoutConfigured) ? _idleTimeoutMinutes : (int?)null,
                 ["windowVisible"] = winInfo.Value<bool?>("windowVisible") ?? !_hiddenBackgroundWindow,
                 ["consoleVisible"] = winInfo.Value<bool?>("consoleVisible") ?? (!_hiddenBackgroundWindow && !_hideConsoleOnly),
+                ["windowMode"] = winInfo["windowMode"],
+                ["windowMaximized"] = winInfo["windowMaximized"],
+                ["vsyncEnabled"] = winInfo["vsyncEnabled"],
+                ["clientSize"] = winInfo["clientSize"],
                 ["windowBounds"] = winInfo["windowBounds"],
                 ["desktopName"] = winInfo["desktopName"],
                 ["onInteractiveDesktop"] = winInfo["onInteractiveDesktop"],
@@ -1991,9 +2006,10 @@ namespace SdvDevBridge
             bool reloadMap = req.Value<bool?>("reloadMap") ?? false;
             var invalidated = new List<string>();
             var reloadedShaders = new List<string>();
+            var reboundWrappers = new List<string>();
             string? shaderHookCalled = null;
 
-            // 同步热刷新 C# 模组已加载的 `.mgfxo` Effect 实例或触发 Content Patcher 的 `patch reload`
+            // 同步热刷新 C# 模组已加载的 `.mgfxo` Effect 实例（及关联参数绑定包装类）或触发 Content Patcher 的 `patch reload`
             if (!string.IsNullOrWhiteSpace(uniqueId))
             {
                 var modInfo = Helper.ModRegistry.Get(uniqueId!);
@@ -2003,7 +2019,9 @@ namespace SdvDevBridge
                 }
                 else
                 {
-                    HotReloadModShadersInMemory(modInfo, req["compiledShaders"] as JArray, reloadedShaders, out shaderHookCalled);
+                    HotReloadModShadersInMemory(modInfo, req["compiledShaders"] as JArray, reloadedShaders, reboundWrappers, out shaderHookCalled);
+                    if (reloadedShaders.Count > 0 || shaderHookCalled != null)
+                        Interlocked.Increment(ref _appliedHotReloadGeneration);
                 }
             }
 
@@ -2052,6 +2070,7 @@ namespace SdvDevBridge
                 ["uniqueId"] = uniqueId,
                 ["invalidatedAssets"] = new JArray(invalidated),
                 ["reloadedShaders"] = reloadedShaders.Count > 0 ? new JArray(reloadedShaders) : null,
+                ["reboundShaderWrappers"] = reboundWrappers.Count > 0 ? new JArray(reboundWrappers) : new JArray(),
                 ["shaderReloadHook"] = shaderHookCalled,
                 ["reloadedLocation"] = reloadedLocation
             };

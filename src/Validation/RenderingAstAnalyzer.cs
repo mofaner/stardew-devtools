@@ -125,7 +125,10 @@ namespace SdvKb.Validation
                     {
                         string? evArgParam = TryGetSecondLambdaParamName(lambda);
                         if (isDisplayBatch)
+                        {
                             CheckActiveSpriteBatchMisuse(lambda, evArgParam, rel, $"lambda({eventMember})", issues);
+                            CheckRenderLoopExpensiveCalls(lambda, rel, $"lambda({eventMember})", issues);
+                        }
                         CheckPerFrameGpuAllocations(lambda, rel, $"lambda({eventMember})", issues);
                     }
                 }
@@ -138,7 +141,10 @@ namespace SdvKb.Validation
             // 旧版只看单文件 `CompilationUnitSyntax`，导致子文件里的私有方法被误报 5 次未还原警告。
             var restoringOrWrappedMethods = ComputeCrossFileRenderTargetProtectedMethods(parsedFiles);
 
-            // 第二遍：逐文件逐方法执行 3 类渲染规则检查
+            // 跨 partial class / 多文件构建从 Display.Rendering* / Rendered*（及 Draw 方法）无条件每帧可达的渲染热路径方法集合
+            var renderHotPathMethods = ComputeCrossFileRenderHotPathMethods(parsedFiles, activeBatchHandlerNames);
+
+            // 第二遍：逐文件逐方法执行 4 类渲染与热路径性能规则检查
             foreach (var (rel, _, cu, fileText) in parsedFiles)
             {
                 bool fileMentionsNonPremultiplied = fileText.Contains("NonPremultiplied", StringComparison.Ordinal);
@@ -152,10 +158,10 @@ namespace SdvKb.Validation
                     bool isActiveBatchMethod = activeBatchHandlerNames.Contains(mName) || HasParameterTypeIn(method, ActiveBatchEventArgTypes, out _);
                     HasParameterTypeIn(method, ActiveBatchEventArgTypes, out string? eventArgsParamName);
 
-                    bool isPerFrameMethod = isActiveBatchMethod
+                    bool isRenderHotMethod = isActiveBatchMethod || renderHotPathMethods.Contains(mName) || IsLikelyDrawMethod(method);
+                    bool isPerFrameMethod = isRenderHotMethod
                         || perFrameHandlerNames.Contains(mName)
-                        || HasParameterTypeIn(method, PerFrameTickEventArgTypes, out _)
-                        || IsLikelyDrawMethod(method);
+                        || HasParameterTypeIn(method, PerFrameTickEventArgTypes, out _);
 
                     // 规则 1：SMAPI Display.Rendered* / Rendering* 内重复 SpriteBatch.Begin 或未闭合恢复
                     if (isActiveBatchMethod)
@@ -176,6 +182,12 @@ namespace SdvKb.Validation
                     if (!fileMentionsNonPremultiplied && !projectUsesNonPremultiplied)
                     {
                         CheckNonPremultipliedColorHazard(method, rel, mName, issues);
+                    }
+
+                    // 规则 4：渲染热路径（含跨 partial class 辅助方法调用链）的循环内无缓存高频调用地图属性 / Content.Load / ItemRegistry.GetData*
+                    if (isRenderHotMethod)
+                    {
+                        CheckRenderLoopExpensiveCalls(method, rel, mName, issues);
                     }
                 }
             }
@@ -308,42 +320,189 @@ namespace SdvKb.Validation
 
         private static bool IsGuardedLazyFieldCache(ObjectCreationExpressionSyntax creation, SyntaxNode methodScope)
         {
-            // Case 1: `_tex ??= new Texture2D(...)`
+            // Case 1: 空合并赋值 `_tex ??= new Texture2D(...)`
             var parentAssign = creation.Ancestors().TakeWhile(n => n != methodScope).OfType<AssignmentExpressionSyntax>().FirstOrDefault();
             if (parentAssign != null && parentAssign.IsKind(SyntaxKind.CoalesceAssignmentExpression))
                 return true;
 
-            // Case 2: 赋值给局部变量（`var rt = new RenderTarget2D(...)` 或 `using var tex = new Texture2D(...)`）一定不是跨帧缓存！
+            // Case 2: 提前 `return` 守卫子句模式（现代 C# 高频写法）：
+            //   `if (_w == w && _h == h && _rt is { IsDisposed: false }) return;`
+            //   `if (_rt != null && !_rt.IsDisposed && _rt.Width == w && _rt.Height == h) return _rt;`
+            if (HasPrecedingEarlyReturnCacheGuard(creation, methodScope))
+                return true;
+
+            // Case 3: 先检查尺寸变化 + Dispose 旧实例再重建的 `EnsureSize` 窗口缩放缓存复用模式：
+            //   `if (_rt != null && (_rt.Width != w || _rt.Height != h)) { _rt.Dispose(); _rt = null; } if (_rt == null) _rt = new RenderTarget2D(...);`
+            //   或 `EnsureRenderTarget(ref _rt, w, h)` 内部检查 Width/Height 变化、调用 Dispose/释放辅助函数后重建
+            if (IsEnsureSizeDisposeAndRecreatePattern(creation, methodScope))
+                return true;
+
+            // Case 4: 赋值给纯临时局部变量（`var rt = new RenderTarget2D(...)` 或 `using var tex = new Texture2D(...)`）且未回写缓存字段/字典
             var localVarDecl = creation.Ancestors().TakeWhile(n => n != methodScope).OfType<LocalDeclarationStatementSyntax>().FirstOrDefault();
             if (localVarDecl != null)
             {
-                // 除非该局部变量紧接着存入字典缓存且处于 TryGetValue / ContainsKey 分支中
-                var enclosingIfForDict = creation.Ancestors().TakeWhile(n => n != methodScope).OfType<IfStatementSyntax>().FirstOrDefault();
-                if (enclosingIfForDict != null)
+                // 若处于缓存未命中分支（如 `if (!cache.TryGetValue(k, out var tex)) { var created = new Texture2D(...); cache[k] = created; }`）则放行
+                foreach (var ifStmt in creation.Ancestors().TakeWhile(n => n != methodScope).OfType<IfStatementSyntax>())
                 {
-                    string cond = enclosingIfForDict.Condition.ToString();
-                    if (cond.Contains("TryGetValue", StringComparison.Ordinal) || cond.Contains("ContainsKey", StringComparison.Ordinal))
+                    if (IsCacheMissOrResizeCondition(ifStmt.Condition))
                         return true;
                 }
                 return false;
             }
 
-            // Case 3: 赋值给字段/属性/字典索引，且外层有 `if (... == null || ... IsDisposed || ... Width != ...)` 守卫
+            // Case 5: 直接赋值给字段/属性/字典索引/ref 参数，且外层包裹了 `if (... == null || ... IsDisposed || ... Width != ...)` 守卫
             foreach (var ifStmt in creation.Ancestors().TakeWhile(n => n != methodScope).OfType<IfStatementSyntax>())
             {
-                string cond = ifStmt.Condition.ToString();
-                if (cond.Contains("null", StringComparison.Ordinal) ||
-                    cond.Contains("IsDisposed", StringComparison.Ordinal) ||
-                    cond.Contains("Width", StringComparison.Ordinal) ||
-                    cond.Contains("Height", StringComparison.Ordinal) ||
-                    cond.Contains("TryGetValue", StringComparison.Ordinal) ||
-                    cond.Contains("ContainsKey", StringComparison.Ordinal) ||
-                    cond.Contains("!", StringComparison.Ordinal))
+                if (IsCacheMissOrResizeCondition(ifStmt.Condition))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsCacheMissOrResizeCondition(ExpressionSyntax condition)
+        {
+            string cond = condition.ToString();
+            return cond.Contains("null", StringComparison.Ordinal) ||
+                   cond.Contains("IsDisposed", StringComparison.Ordinal) ||
+                   cond.Contains("Width", StringComparison.Ordinal) ||
+                   cond.Contains("Height", StringComparison.Ordinal) ||
+                   cond.Contains("Bounds", StringComparison.Ordinal) ||
+                   cond.Contains("Size", StringComparison.OrdinalIgnoreCase) ||
+                   cond.Contains("TryGetValue", StringComparison.Ordinal) ||
+                   cond.Contains("ContainsKey", StringComparison.Ordinal) ||
+                   cond.Contains("!", StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 识别同一代码块（或外层块）中排在当前 `new RenderTarget2D/Texture2D` 之前的提前 `return` 缓存命中守卫：
+        /// 例如 `if (w == _lastW && h == _lastH && _rt is { IsDisposed: false }) return;`
+        /// 或 `if (_rt is not null && !_rt.IsDisposed) return;`。
+        /// </summary>
+        private static bool HasPrecedingEarlyReturnCacheGuard(ObjectCreationExpressionSyntax creation, SyntaxNode methodScope)
+        {
+            for (SyntaxNode? cur = creation; cur != null && cur != methodScope; cur = cur.Parent)
+            {
+                if (cur.Parent is not BlockSyntax block)
+                    continue;
+
+                foreach (var stmt in block.Statements)
+                {
+                    // 只检查排在当前语句前面的同级先驱语句
+                    if (stmt == cur || stmt.SpanStart >= cur.SpanStart)
+                        break;
+
+                    if (stmt is not IfStatementSyntax ifStmt || ifStmt.Else != null)
+                        continue;
+
+                    if (!BranchAlwaysExitsMethod(ifStmt.Statement))
+                        continue;
+
+                    if (ConditionChecksCachedResourceHit(ifStmt.Condition))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool BranchAlwaysExitsMethod(StatementSyntax stmt)
+        {
+            if (stmt is ReturnStatementSyntax || stmt is ThrowStatementSyntax)
+                return true;
+            if (stmt is BlockSyntax b && b.Statements.Count > 0)
+            {
+                var last = b.Statements[b.Statements.Count - 1];
+                return last is ReturnStatementSyntax || last is ThrowStatementSyntax;
+            }
+            return false;
+        }
+
+        private static bool ConditionChecksCachedResourceHit(ExpressionSyntax condition)
+        {
+            // 支持现代 C# 属性模式 / 非空模式：`Field is { IsDisposed: false }`、`Field is not null`、`Field is RenderTarget2D { ... }`
+            if (condition.DescendantNodesAndSelf().OfType<IsPatternExpressionSyntax>().Any())
+                return true;
+
+            string cond = condition.ToString();
+            return cond.Contains("IsDisposed", StringComparison.Ordinal) ||
+                   cond.Contains("!= null", StringComparison.Ordinal) ||
+                   cond.Contains("Width", StringComparison.Ordinal) ||
+                   cond.Contains("Height", StringComparison.Ordinal) ||
+                   cond.Contains("TryGetValue", StringComparison.Ordinal) ||
+                   cond.Contains("ContainsKey", StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 识别窗口缩放/分辨率变化时标准的 `EnsureSize` 模式：
+        /// 方法内既检查了尺寸变化（`Width` / `Height` / `Size` / `Viewport`），又在重建前执行了释放旧实例逻辑（`Dispose` / `Release` / `Clear`），
+        /// 且新分配的实例被回写到缓存字段/属性/`ref` 参数或作为 `Ensure*`/`GetOrCreate*` 返回值（而非用完即丢的纯临时对象）。
+        /// </summary>
+        private static bool IsEnsureSizeDisposeAndRecreatePattern(ObjectCreationExpressionSyntax creation, SyntaxNode methodScope)
+        {
+            // 确保该对象不是悬空未保存的孤立局部临时变量（若赋给了局部变量，后续必须有回写到字段/属性/数组/return）
+            var localDecl = creation.Ancestors().TakeWhile(n => n != methodScope).OfType<LocalDeclarationStatementSyntax>().FirstOrDefault();
+            if (localDecl != null)
+            {
+                var varId = localDecl.Declaration.Variables.FirstOrDefault()?.Identifier.ValueText;
+                if (string.IsNullOrEmpty(varId) || !LocalVariableEscapesToCacheOrReturn(varId!, localDecl.Span.End, methodScope))
+                    return false;
+            }
+
+            bool checksDimensions = false;
+            bool disposesPriorBeforeCreate = false;
+
+            foreach (var tokenOrNode in methodScope.DescendantNodes())
+            {
+                if (tokenOrNode is IdentifierNameSyntax id)
+                {
+                    string name = id.Identifier.ValueText;
+                    if (name.Equals("Width", StringComparison.Ordinal) ||
+                        name.Equals("Height", StringComparison.Ordinal) ||
+                        name.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("Size", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        // 排除仅仅是 `new RenderTarget2D(gd, viewport.Width, viewport.Height)` 构造函数实参本身！
+                        bool insideCreationArgsOnly = id.Ancestors().Any(a => a == creation);
+                        if (!insideCreationArgsOnly)
+                            checksDimensions = true;
+                    }
+                }
+                else if (tokenOrNode is InvocationExpressionSyntax inv && inv.SpanStart < creation.SpanStart)
+                {
+                    string? called = TryExtractInvokedMethodName(inv);
+                    if (!string.IsNullOrEmpty(called) &&
+                        (called!.IndexOf("Dispose", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         called.IndexOf("Release", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        disposesPriorBeforeCreate = true;
+                    }
+                }
+            }
+
+            return checksDimensions && disposesPriorBeforeCreate;
+        }
+
+        private static bool LocalVariableEscapesToCacheOrReturn(string localName, int afterPos, SyntaxNode methodScope)
+        {
+            foreach (var node in methodScope.DescendantNodes())
+            {
+                if (node.SpanStart < afterPos)
+                    continue;
+
+                if (node is ReturnStatementSyntax ret && ret.Expression != null &&
+                    ret.Expression.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(i => i.Identifier.ValueText == localName))
+                {
+                    return true;
+                }
+
+                if (node is AssignmentExpressionSyntax assign &&
+                    assign.Right.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(i => i.Identifier.ValueText == localName))
                 {
                     return true;
                 }
             }
-
             return false;
         }
 
@@ -541,6 +700,223 @@ namespace SdvKb.Validation
                 });
                 break; // 每个方法最多提示一次，避免循环填像素代码刷屏
             }
+        }
+
+        private static readonly HashSet<string> ExpensiveMapTileMethods = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "doesTileHaveProperty",
+            "doesTileHavePropertyNoNull",
+            "doesEitherTileOrTileIndexPropertyEqual",
+            "isTilePassable"
+        };
+
+        /// <summary>
+        /// 跨 `partial class` 多文件构建从 `Display.Rendering*` / `Rendered*`（或 `Draw(SpriteBatch)`）每帧无条件可达的方法集合（最多向下追踪 4 跳）。
+        /// 注意：若调用点位于显式的“脏标记 / 换图重建 / 懒初始化 / 分帧节流” `if` 分支内（如 `if (_cachedLoc != loc || _dirty) RebuildTileCache(loc);`），
+        /// 则不将其视为每帧 60 次无缓存热调用，从而消除合法缓存重建辅助函数的误报！
+        /// </summary>
+        private static HashSet<string> ComputeCrossFileRenderHotPathMethods(
+            List<(string RelPath, SyntaxTree Tree, CompilationUnitSyntax Root, string RawText)> parsedFiles,
+            HashSet<string> activeBatchHandlerNames)
+        {
+            var roots = new HashSet<string>(activeBatchHandlerNames, StringComparer.Ordinal);
+            var hotCalleesByMethod = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+            foreach (var (_, _, cu, _) in parsedFiles)
+            {
+                foreach (var m in cu.DescendantNodes().OfType<MethodDeclarationSyntax>())
+                {
+                    if (m.Body == null && m.ExpressionBody == null)
+                        continue;
+
+                    string name = m.Identifier.ValueText;
+                    if (HasParameterTypeIn(m, ActiveBatchEventArgTypes, out _) || IsLikelyDrawMethod(m))
+                    {
+                        roots.Add(name);
+                    }
+
+                    if (!hotCalleesByMethod.TryGetValue(name, out var callees))
+                    {
+                        callees = new HashSet<string>(StringComparer.Ordinal);
+                        hotCalleesByMethod[name] = callees;
+                    }
+
+                    foreach (var inv in m.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                    {
+                        if (IsInsideNestedLambdaOrLocalFunction(inv, m))
+                            continue;
+                        if (IsGuardedByCacheOrDirtyRebuildCondition(inv, m))
+                            continue;
+
+                        string? called = TryExtractInvokedMethodName(inv);
+                        if (!string.IsNullOrEmpty(called) && called != name)
+                            callees.Add(called!);
+                    }
+                }
+            }
+
+            var reachable = new HashSet<string>(roots, StringComparer.Ordinal);
+            var frontier = new HashSet<string>(roots, StringComparer.Ordinal);
+            for (int depth = 0; depth < 4 && frontier.Count > 0; depth++)
+            {
+                var next = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var cur in frontier)
+                {
+                    if (!hotCalleesByMethod.TryGetValue(cur, out var callees))
+                        continue;
+                    foreach (var c in callees)
+                    {
+                        if (reachable.Add(c))
+                            next.Add(c);
+                    }
+                }
+                frontier = next;
+            }
+
+            return reachable;
+        }
+
+        /// <summary>
+        /// 检测每帧 60 次渲染回调调用链的循环（`for`/`foreach`/`while`/`do`）内是否直接调用了昂贵的地图属性字典查找、
+        /// 未缓存的 `Content.Load` 或遍历大集合时的 `ItemRegistry.GetData*`。
+        /// </summary>
+        private static void CheckRenderLoopExpensiveCalls(
+            SyntaxNode scopeNode,
+            string relFile,
+            string memberLabel,
+            List<ValidationIssue> issues)
+        {
+            var reportedApisInMethod = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var inv in scopeNode.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            {
+                if (!IsInsideLoopWithinScope(inv, scopeNode))
+                    continue;
+
+                // 若外层有明确的缓存未命中 / 地图切换 / 脏标记 / Tick 分频守卫，说明是低频缓存构建而非每帧裸跑，不误报！
+                if (IsGuardedByCacheOrDirtyRebuildCondition(inv, scopeNode))
+                    continue;
+
+                if (TryClassifyExpensiveRenderLoopCall(inv, out string? apiDesc, out string? advice) &&
+                    !string.IsNullOrEmpty(apiDesc) &&
+                    reportedApisInMethod.Add(apiDesc!))
+                {
+                    int line = GetLineNumber(inv);
+                    issues.Add(new ValidationIssue
+                    {
+                        Severity = "WARN",
+                        File = $"{relFile}:{line}",
+                        Message = $"Render hot-path loop hazard in `{memberLabel}`: `{apiDesc}` is called inside a loop on a 60-FPS render path, causing severe CPU frame-time spikes on iGPUs/handhelds. {advice}"
+                    });
+                }
+            }
+        }
+
+        private static bool IsInsideLoopWithinScope(SyntaxNode node, SyntaxNode stopAt)
+        {
+            for (SyntaxNode? cur = node.Parent; cur != null && cur != stopAt; cur = cur.Parent)
+            {
+                // 若遇到延迟事件委托则停止，但允许识别同步循环体内的代码
+                if (cur is AnonymousMethodExpressionSyntax || cur is LocalFunctionStatementSyntax)
+                    return false;
+                if (cur is LambdaExpressionSyntax)
+                {
+                    // 若 Lambda 是 `.ForEach(...)` 的参数，本身就是循环；否则不跨未知异步回调误报
+                    if (cur.Parent is ArgumentSyntax arg &&
+                        arg.Parent?.Parent is InvocationExpressionSyntax outerInv &&
+                        TryExtractInvokedMethodName(outerInv) == "ForEach")
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (cur is ForStatementSyntax ||
+                    cur is ForEachStatementSyntax ||
+                    cur is ForEachVariableStatementSyntax ||
+                    cur is WhileStatementSyntax ||
+                    cur is DoStatementSyntax)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsGuardedByCacheOrDirtyRebuildCondition(SyntaxNode node, SyntaxNode stopAt)
+        {
+            foreach (var ifStmt in node.Ancestors().TakeWhile(n => n != stopAt).OfType<IfStatementSyntax>())
+            {
+                // 确保 node 位于 `if (cond)` 的真分支而非无关 `else`（除非 cond 本身是正向缓存命中提前跳过）
+                string cond = ifStmt.Condition.ToString();
+                if (cond.IndexOf("Dirty", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cond.IndexOf("Rebuild", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cond.IndexOf("Cache", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cond.IndexOf("TryGetValue", StringComparison.Ordinal) >= 0 ||
+                    cond.IndexOf("ContainsKey", StringComparison.Ordinal) >= 0 ||
+                    cond.IndexOf("IsMultipleOf", StringComparison.Ordinal) >= 0 ||
+                    cond.IndexOf("== null", StringComparison.Ordinal) >= 0 ||
+                    cond.IndexOf("is null", StringComparison.Ordinal) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryClassifyExpensiveRenderLoopCall(
+            InvocationExpressionSyntax inv,
+            out string? apiDesc,
+            out string? advice)
+        {
+            apiDesc = null;
+            advice = null;
+
+            string? methodName = TryExtractInvokedMethodName(inv);
+            if (string.IsNullOrEmpty(methodName))
+                return false;
+
+            // 1. 地图格属性与通行度高频查表：`doesTileHaveProperty*`、`isTilePassable`、`getMapProperty` / `GetMapProperty*` / `TryGetMapProperty*` / `GetTilePropertySplitBySpaces`
+            if (ExpensiveMapTileMethods.Contains(methodName!) ||
+                methodName!.StartsWith("GetMapProperty", StringComparison.OrdinalIgnoreCase) ||
+                methodName.StartsWith("TryGetMapProperty", StringComparison.OrdinalIgnoreCase) ||
+                methodName.Equals("HasMapPropertyWithValue", StringComparison.Ordinal) ||
+                methodName.Equals("GetTilePropertySplitBySpaces", StringComparison.Ordinal))
+            {
+                apiDesc = $"GameLocation.{methodName}(...)";
+                advice = "Pre-compute and cache tile/map flags in a `bool[,]` / `List<Point>` on `Warped` / `DayStarted` (or when `Game1.currentLocation` changes) instead of querying xTile property dictionaries every frame.";
+                return true;
+            }
+
+            if (inv.Expression is MemberAccessExpressionSyntax ma)
+            {
+                string receiver = ma.Expression.ToString().Replace(" ", "");
+
+                // 2. 渲染循环内未缓存的 `Content.Load` / `GameContent.Load` / `ModContent.Load`
+                if (methodName == "Load" &&
+                    (receiver.EndsWith("GameContent", StringComparison.Ordinal) ||
+                     receiver.EndsWith("ModContent", StringComparison.Ordinal) ||
+                     receiver.EndsWith(".Content", StringComparison.Ordinal) ||
+                     receiver.Equals("Content", StringComparison.Ordinal) ||
+                     receiver.Equals("Game1.content", StringComparison.Ordinal) ||
+                     receiver.Equals("Game1.temporaryContent", StringComparison.Ordinal)))
+                {
+                    apiDesc = $"{ma.Expression}.Load(...)";
+                    advice = "Cache loaded `Texture2D` / data assets in a field or dictionary (invalidating on `AssetsInvalidated`) instead of calling `Content.Load` inside a per-frame render loop.";
+                    return true;
+                }
+
+                // 3. 渲染循环内高频调用 `ItemRegistry.GetData*` / `ItemRegistry.Create`
+                if (receiver.EndsWith("ItemRegistry", StringComparison.Ordinal) &&
+                    (methodName.StartsWith("GetData", StringComparison.Ordinal) || methodName == "Create"))
+                {
+                    apiDesc = $"ItemRegistry.{methodName}(...)";
+                    advice = "Cache resolved `ParsedItemData` / `Texture2D` & sourceRect per `QualifiedItemId` outside the render loop instead of re-parsing item metadata every frame.";
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static bool HasParameterTypeIn(MethodDeclarationSyntax method, HashSet<string> typeNames, out string? matchedParamName)

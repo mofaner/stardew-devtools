@@ -305,7 +305,12 @@ namespace SdvKb.Live
             bool noFocus = false,
             bool hideConsole = false,
             bool hold = false,
-            int? idleTimeoutMinutes = null)
+            int? idleTimeoutMinutes = null,
+            string? windowMode = null,
+            bool maximize = false,
+            bool? vsync = null,
+            int? windowWidth = null,
+            int? windowHeight = null)
         {
             // Check if project has sdv-project.json requesting isolated mode by default
             if (!isolated && string.IsNullOrWhiteSpace(customModsPath) && !string.IsNullOrWhiteSpace(projectDir) && Directory.Exists(projectDir))
@@ -343,14 +348,16 @@ namespace SdvKb.Live
                 if (!string.IsNullOrWhiteSpace(saveFolder))
                 {
                     BridgeClient.SendRequired(new { action = "load_save", save = saveFolder });
-                    return WaitUntilWorldReady(timeoutSeconds);
+                    string readyExisting = WaitUntilWorldReady(timeoutSeconds);
+                    return ApplyRequestedWindowOverridesIfAny(readyExisting, windowMode, maximize, vsync, windowWidth, windowHeight);
                 }
                 if (useDisposableTestWorld || resetTestWorld)
                 {
                     BridgeClient.SendRequired(new { action = "new_test_save", farmer = "SdvTester", farm = "SdvDevTest", reset = resetTestWorld });
-                    return WaitUntilWorldReady(timeoutSeconds);
+                    string readyExisting = WaitUntilWorldReady(timeoutSeconds);
+                    return ApplyRequestedWindowOverridesIfAny(readyExisting, windowMode, maximize, vsync, windowWidth, windowHeight);
                 }
-                return GetLiveStatusJson();
+                return ApplyRequestedWindowOverridesIfAny(GetLiveStatusJson(), windowMode, maximize, vsync, windowWidth, windowHeight);
             }
 
             try
@@ -409,7 +416,20 @@ namespace SdvKb.Live
 
                 SetLifecycleState(ActiveLifecycleState ?? "starting", "Waiting for SMAPI & Content Patcher startup");
                 int effectiveIdleMin = idleTimeoutMinutes ?? (background ? DefaultBackgroundIdleTimeoutMinutes : 0);
-                bool brokeAway = SpawnDetachedSmapiProcess(smapiExe, gamePath, targetModsRoot, autoLoadEnv, background, noFocus, hideConsole, effectiveIdleMin);
+                bool brokeAway = SpawnDetachedSmapiProcess(
+                    smapiExe,
+                    gamePath,
+                    targetModsRoot,
+                    autoLoadEnv,
+                    background,
+                    noFocus,
+                    hideConsole,
+                    effectiveIdleMin,
+                    windowMode,
+                    maximize,
+                    vsync,
+                    windowWidth,
+                    windowHeight);
 
                 string statusJson = WaitUntilNewBridgeSessionReady(
                     saveFolder,
@@ -418,6 +438,7 @@ namespace SdvKb.Live
                     timeoutSeconds,
                     previousPidToIgnore: null);
 
+                statusJson = ApplyRequestedWindowOverridesIfAny(statusJson, windowMode, maximize, vsync, windowWidth, windowHeight);
                 return AttachEphemeralJobWarningIfNeeded(statusJson, brokeAway, hold, effectiveIdleMin);
             }
             finally
@@ -446,6 +467,36 @@ namespace SdvKb.Live
                 Thread.Sleep(1000);
                 if (FindRunningSmapiProcess() == null)
                     break;
+            }
+        }
+
+        private static string ApplyRequestedWindowOverridesIfAny(
+            string baseStatusJson,
+            string? windowMode,
+            bool maximize,
+            bool? vsync,
+            int? width,
+            int? height)
+        {
+            if (string.IsNullOrWhiteSpace(windowMode) && !maximize && !vsync.HasValue && (!width.HasValue || !height.HasValue))
+                return baseStatusJson;
+
+            try
+            {
+                BridgeClient.TrySendJson(JsonSerializer.Serialize(new
+                {
+                    action = "window_control",
+                    windowMode,
+                    maximize,
+                    vsync,
+                    width,
+                    height
+                }), connectTimeoutMs: 2500);
+                return GetLiveStatusJson();
+            }
+            catch
+            {
+                return baseStatusJson;
             }
         }
 
@@ -572,7 +623,12 @@ namespace SdvKb.Live
             bool noFocus = true,
             bool? hideConsoleOverride = null,
             bool hold = false,
-            int? idleTimeoutMinutes = null)
+            int? idleTimeoutMinutes = null,
+            string? windowMode = null,
+            bool maximize = false,
+            bool? vsync = null,
+            int? windowWidth = null,
+            int? windowHeight = null)
         {
             SetLifecycleState("restarting", "Compiling & validating mod before restart");
             try
@@ -740,7 +796,8 @@ namespace SdvKb.Live
                         {
                             try { running.Kill(); running.WaitForExit(4000); } catch { }
                         }
-                        return WaitUntilNewBridgeSessionReady(previousSave, useDisposableTestWorld, resetTestWorld, timeoutSeconds, previousPidToIgnore: oldPid);
+                        string srReady = WaitUntilNewBridgeSessionReady(previousSave, useDisposableTestWorld, resetTestWorld, timeoutSeconds, previousPidToIgnore: oldPid);
+                        return ApplyRequestedWindowOverridesIfAny(srReady, windowMode, maximize, vsync, windowWidth, windowHeight);
                     }
                 }
 
@@ -777,7 +834,12 @@ namespace SdvKb.Live
                     noFocus: noFocus,
                     hideConsole: hideConsoleOverride ?? false,
                     hold: hold,
-                    idleTimeoutMinutes: idleTimeoutMinutes);
+                    idleTimeoutMinutes: idleTimeoutMinutes,
+                    windowMode: windowMode,
+                    maximize: maximize,
+                    vsync: vsync,
+                    windowWidth: windowWidth,
+                    windowHeight: windowHeight);
             }
             finally
             {
@@ -1089,7 +1151,12 @@ namespace SdvKb.Live
             bool background = false,
             bool noFocus = false,
             bool hideConsole = false,
-            int idleTimeoutMinutes = 0)
+            int idleTimeoutMinutes = 0,
+            string? windowMode = null,
+            bool maximize = false,
+            bool? vsync = null,
+            int? windowWidth = null,
+            int? windowHeight = null)
         {
             const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
             const uint CREATE_NEW_CONSOLE = 0x00000010;
@@ -1176,6 +1243,26 @@ namespace SdvKb.Live
                 envDict["SDV_DEV_IDLE_TIMEOUT_MIN"] = idleTimeoutMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture);
             else
                 envDict.Remove("SDV_DEV_IDLE_TIMEOUT_MIN");
+
+            if (!string.IsNullOrWhiteSpace(windowMode))
+                envDict["SDV_DEV_WINDOW_MODE"] = windowMode!;
+            else
+                envDict.Remove("SDV_DEV_WINDOW_MODE");
+
+            if (maximize)
+                envDict["SDV_DEV_MAXIMIZE"] = "1";
+            else
+                envDict.Remove("SDV_DEV_MAXIMIZE");
+
+            if (vsync.HasValue)
+                envDict["SDV_DEV_VSYNC"] = vsync.Value ? "1" : "0";
+            else
+                envDict.Remove("SDV_DEV_VSYNC");
+
+            if (windowWidth.HasValue && windowHeight.HasValue)
+                envDict["SDV_DEV_WINDOW_SIZE"] = $"{windowWidth.Value}x{windowHeight.Value}";
+            else
+                envDict.Remove("SDV_DEV_WINDOW_SIZE");
 
             var envBlockSb = new StringBuilder();
             foreach (var kv in envDict)

@@ -1,7 +1,7 @@
 {
   "Name": "SdvDev Automated Test Bridge",
   "Author": "stardew-devtools",
-  "Version": "1.7.0",
+  "Version": "1.8.0",
   "Description": "Main-thread IPC bridge for sdv-dev automated mod testing, two-tier zero-restart C# & shader hot-reloading, live C# eval, and non-intrusive UI inspection.",
   "UniqueID": "SdvDev.TestBridge",
   "EntryDll": "SdvDevBridge.dll",

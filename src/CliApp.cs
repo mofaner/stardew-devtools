@@ -1287,9 +1287,9 @@ namespace SdvKb
             EnsureCommandOptions(
                 "start",
                 args,
-                new[] { "--game-path", "-g", "--save", "-s", "--project", "-p", "--mods-path", "--extra-mods", "--with-mods", "--timeout", "-t", "--idle-timeout" },
+                new[] { "--game-path", "-g", "--save", "-s", "--project", "-p", "--mods-path", "--extra-mods", "--with-mods", "--timeout", "-t", "--idle-timeout", "--window-mode", "--vsync", "--size" },
                 "--isolated", "--test-world", "--new-test-save", "--reset-test-world", "--background", "--no-window", "--headless", "--visible",
-                "--no-console", "--hide-console", "--show-console", "--no-focus", "--hold");
+                "--no-console", "--hide-console", "--show-console", "--no-focus", "--hold", "--maximize");
 
             var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
             string? save = GetOption(args, "--save", "-s");
@@ -1297,6 +1297,10 @@ namespace SdvKb
             string? modsPath = GetOption(args, "--mods-path");
             string? withModsRaw = GetOption(args, "--extra-mods", "--with-mods");
             string? idleStr = GetOption(args, "--idle-timeout");
+            string? windowMode = ParseAndValidateWindowModeOption(GetOption(args, "--window-mode"));
+            bool? vsync = ParseOptionalBoolSwitch(GetOption(args, "--vsync"), "--vsync");
+            var sizePt = ParseDimensionPairOption(GetOption(args, "--size"), "--size");
+            bool maximize = HasFlag(args, "--maximize");
             bool isolated = HasFlag(args, "--isolated");
             bool testWorld = HasFlag(args, "--test-world", "--new-test-save");
             bool resetTestWorld = HasFlag(args, "--reset-test-world");
@@ -1323,26 +1327,46 @@ namespace SdvKb
                 noFocus: noFocus,
                 hideConsole: hideConsole,
                 hold: hold,
-                idleTimeoutMinutes: idleTimeoutMin);
+                idleTimeoutMinutes: idleTimeoutMin,
+                windowMode: windowMode,
+                maximize: maximize,
+                vsync: vsync,
+                windowWidth: sizePt?.X,
+                windowHeight: sizePt?.Y);
             LiveGameController.PrintAndHoldIfRequested(json, hold);
             return 0;
         }
 
         private static int RunWindowControl(string[] args)
         {
-            string[] valOpts = Array.Empty<string>();
+            string[] valOpts = { "--mode", "-m", "--window-mode", "--vsync", "--size" };
             EnsureCommandOptions(
                 "window",
                 args,
                 valOpts,
                 "--show", "--visible", "--background", "--hide", "--no-window",
-                "--no-console", "--hide-console", "--show-console", "--focus", "--no-focus");
+                "--no-console", "--hide-console", "--show-console", "--focus", "--no-focus", "--maximize");
 
-            string? mode = null;
+            string? visibility = null;
             if (HasFlag(args, "--background", "--hide", "--no-window"))
-                mode = "background";
+                visibility = "background";
             else if (HasFlag(args, "--show", "--visible"))
-                mode = "show";
+                visibility = "show";
+
+            string? rawModeOpt = GetOption(args, "--mode", "-m", "--window-mode");
+            string? windowMode = null;
+            if (!string.IsNullOrWhiteSpace(rawModeOpt))
+            {
+                string norm = rawModeOpt!.Trim().ToLowerInvariant();
+                if (norm == "background" || norm == "hide" || norm == "show" || norm == "visible")
+                    visibility ??= norm;
+                else
+                    windowMode = ParseAndValidateWindowModeOption(norm);
+            }
+
+            bool maximize = HasFlag(args, "--maximize");
+            bool? vsync = ParseOptionalBoolSwitch(GetOption(args, "--vsync"), "--vsync");
+            var sizePt = ParseDimensionPairOption(GetOption(args, "--size"), "--size");
 
             bool? hideConsole = null;
             if (HasFlag(args, "--no-console", "--hide-console"))
@@ -1355,11 +1379,58 @@ namespace SdvKb
             Console.WriteLine(BridgeClient.SendRequired(new
             {
                 action = "window_control",
-                mode,
+                visibility,
+                windowMode,
+                maximize,
+                vsync,
+                width = sizePt?.X,
+                height = sizePt?.Y,
                 hideConsole,
                 focus
             }));
             return 0;
+        }
+
+        private static string? ParseAndValidateWindowModeOption(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+            string norm = raw!.Trim().ToLowerInvariant();
+            return norm switch
+            {
+                "windowed" or "window" => "windowed",
+                "borderless" or "windowed_borderless" or "windowed-borderless" => "borderless",
+                "fullscreen" or "exclusive" => "fullscreen",
+                _ => throw new ArgumentException($"Invalid window mode `{raw}` (expected `windowed`, `borderless`, or `fullscreen`).")
+            };
+        }
+
+        private static bool? ParseOptionalBoolSwitch(string? raw, string optName)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+            string norm = raw!.Trim().ToLowerInvariant();
+            return norm switch
+            {
+                "on" or "true" or "1" or "yes" or "enable" or "enabled" => true,
+                "off" or "false" or "0" or "no" or "disable" or "disabled" => false,
+                _ => throw new ArgumentException($"Invalid `{optName} {raw}` value (expected `on` or `off`).")
+            };
+        }
+
+        private static (int X, int Y)? ParseDimensionPairOption(string? raw, string optName)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+            string[] parts = raw!.Trim().Split(new[] { 'x', 'X', ',' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 2 &&
+                int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) &&
+                int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) &&
+                w > 0 && h > 0)
+            {
+                return (w, h);
+            }
+            throw new ArgumentException($"Invalid `{optName} {raw}` (expected `<Width>x<Height>`, e.g. `1920x1080` or `2560x1440`).");
         }
 
         private static int RunRestart(string[] args)
@@ -1367,10 +1438,10 @@ namespace SdvKb
             EnsureCommandOptions(
                 "restart",
                 args,
-                new[] { "--game-path", "-g", "--project", "-p", "--save", "-s", "--mods-path", "--extra-mods", "--with-mods", "--timeout", "-t", "--idle-timeout" },
+                new[] { "--game-path", "-g", "--project", "-p", "--save", "-s", "--mods-path", "--extra-mods", "--with-mods", "--timeout", "-t", "--idle-timeout", "--window-mode", "--vsync", "--size" },
                 "--isolated", "--full-mods", "--test-world", "--new-test-save", "--reset-test-world", "--cold", "--force",
                 "--same-desktop", "--keep-window", "--visible", "--focus", "--no-focus", "--background", "--no-window", "--headless",
-                "--no-console", "--hide-console", "--show-console", "--hold");
+                "--no-console", "--hide-console", "--show-console", "--hold", "--maximize");
 
             var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
             string? project = GetOption(args, "--project", "-p");
@@ -1378,6 +1449,10 @@ namespace SdvKb
             string? modsPath = GetOption(args, "--mods-path");
             string? withModsRaw = GetOption(args, "--extra-mods", "--with-mods");
             string? idleStr = GetOption(args, "--idle-timeout");
+            string? windowMode = ParseAndValidateWindowModeOption(GetOption(args, "--window-mode"));
+            bool? vsync = ParseOptionalBoolSwitch(GetOption(args, "--vsync"), "--vsync");
+            var sizePt = ParseDimensionPairOption(GetOption(args, "--size"), "--size");
+            bool maximize = HasFlag(args, "--maximize");
             bool isolated = HasFlag(args, "--isolated");
             bool fullMods = HasFlag(args, "--full-mods");
             bool testWorld = HasFlag(args, "--test-world", "--new-test-save");
@@ -1416,7 +1491,12 @@ namespace SdvKb
                 noFocus: noFocus,
                 hideConsoleOverride: hideConsoleOverride,
                 hold: hold,
-                idleTimeoutMinutes: idleTimeoutMin);
+                idleTimeoutMinutes: idleTimeoutMin,
+                windowMode: windowMode,
+                maximize: maximize,
+                vsync: vsync,
+                windowWidth: sizePt?.X,
+                windowHeight: sizePt?.Y);
             LiveGameController.PrintAndHoldIfRequested(json, hold);
             return 0;
         }
@@ -1708,6 +1788,20 @@ namespace SdvKb
                 }
             }
 
+            List<string>? reboundWrappers = null;
+            try
+            {
+                using var bDoc = JsonDocument.Parse(bridgeResp);
+                if (bDoc.RootElement.TryGetProperty("reboundShaderWrappers", out var rwEl) && rwEl.ValueKind == JsonValueKind.Array)
+                {
+                    reboundWrappers = rwEl.EnumerateArray()
+                        .Where(x => x.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(x.GetString()))
+                        .Select(x => x.GetString()!)
+                        .ToList();
+                }
+            }
+            catch { }
+
             totalSw.Stop();
             PrintJson(new
             {
@@ -1719,6 +1813,7 @@ namespace SdvKb
                 totalElapsedMs = Math.Round(totalSw.Elapsed.TotalMilliseconds, 1),
                 addedHelpers = compileRes.AddedHelperMethodNames.Count > 0 ? compileRes.AddedHelperMethodNames : null,
                 compiledShaders = compileRes.CompiledShaders.Count > 0 ? compileRes.CompiledShaders : null,
+                reboundShaderWrappers = reboundWrappers ?? new List<string>(),
                 notices = notices.Count > 0 ? notices : null,
                 bridge = JsonSerializer.Deserialize<object>(bridgeResp)
             });
@@ -1738,8 +1833,17 @@ namespace SdvKb
                 {
                     string dstDll = Path.Combine(targetDir, entryDll);
                     string tmpDll = dstDll + ".hotswap.tmp";
+                    string hotSidecar = dstDll + ".hotreload_latest";
                     File.WriteAllBytes(tmpDll, peBytes);
-                    DotNet6ModCompiler.MoveFileLockTolerant(tmpDll, dstDll, out _, out _);
+                    DotNet6ModCompiler.MoveFileLockTolerant(tmpDll, dstDll, out _, out bool blockedDll);
+                    if (blockedDll)
+                    {
+                        try { File.Copy(tmpDll, hotSidecar, overwrite: true); } catch { }
+                    }
+                    else
+                    {
+                        try { if (File.Exists(hotSidecar)) File.Delete(hotSidecar); } catch { }
+                    }
                     try { if (File.Exists(tmpDll)) File.Delete(tmpDll); } catch { }
 
                     if (pdbBytes != null && pdbBytes.Length > 0)
@@ -3097,8 +3201,8 @@ OPTIONS:
   map-find-space              在实机（含 CP/SVE 合并后）扫描地图安全空地，自动避开水面/灌木/建筑/Warp 与 NPC 日程路线
 
 实机自动化控制、免重启调参、视觉对比/连拍、快照与性能探针:
-  live / window / saves       查看进程与真实窗口可见性 (`windowVisible`/`desktopName`)、运行期秒切前后台/隐藏控制台 (`window`)、列出存档
-  start                       启动 SMAPI（`--isolated` 隔离秒开、`--hold` 配合宿主 Daemon 保活、`--no-console` 免黑框、`--background` 离屏隐藏）
+  live / window / saves       查看进程/窗口/VSync 状态，运行期秒切前后台/窗口模式 (`windowed|borderless|fullscreen`)/工作区最大化 (`--maximize`)/开关 VSync
+  start                       启动 SMAPI（支持 `--isolated`、`--hold` 宿主保活、`--window-mode`、`--maximize`、`--vsync on|off`、`--no-console`、`--background`）
   restart                     先 check+build（失败保留原进程），通过后无锁暂存热重启（支持 `--same-desktop` 无焦点原位刷新 / `--background`）
   reload / reload-assets      零重启双层 C# 代码热更新（0.15s 原地改方法体保状态 / 0.3s 新增类或字段自动重挂载）+ `.fx` 着色器与 CP 热刷
   config                      免重启 0.05 秒实时读取/修改/重置模组配置（`--get [Key]` / `--set Key=Val` / `--reset`）
@@ -3287,12 +3391,12 @@ OPTIONS:
 
 启动、宿主沙盒保活 (`--hold`)、窗口模式与热迭代：
   sdv-dev live                                                         无锁只读查看进程、窗口可见性与实时加载进度（即使 150s+ 大包 restart 期间也秒返 `state`/`elapsedSec` 与最新日志！）
-  sdv-dev start --isolated [--project <dir>] [--extra-mods Id1,Id2] [--no-console] [--background] [--hold] [--idle-timeout 25] --test-world
+  sdv-dev start --isolated [--project <dir>] [--window-mode windowed|borderless|fullscreen] [--maximize] [--vsync on|off] [--size WxH] [--no-console] [--background] [--hold] [--idle-timeout 25] --test-world
       - 在会回收子进程的 AI 沙盒终端中，推荐以宿主 `IsDaemon: true` 执行 `sdv-dev start ... --hold`（就绪后立即刷出 JSON 并驻留维持 Job Object 不断连，支持 `sdv-dev stop` 随时关闭；`--background` 模式默认 25 分钟无操作自动超时自退防僵尸进程！）；
-      - 加 `--no-console` **只显示星露谷游戏画面窗口、不弹 SMAPI 黑色控制台窗口**；加 `--background` 则移至屏幕外隐藏运行；
-      - `--extra-mods` 可免改 `sdv-project.json` 临时挂载 SVE/RSV 等拓展模组。
-  sdv-dev window [--show | --background] [--no-console | --show-console] [--focus]
-      无需重启游戏，运行中 10ms 秒切前后台窗口显示，或单独隐藏/恢复 SMAPI 黑色控制台窗口！
+      - 支持 `--window-mode`、`--maximize`（有边框窗口工作区最大化，保留标题栏与任务栏）与 `--vsync off`（避免高刷屏有边框窗口触发 Windows DWM 四分频锁帧，且不污染玩家个人 `startup_preferences`！）；
+      - 加 `--no-console` **只显示星露谷游戏画面窗口、不弹 SMAPI 黑色控制台窗口**；加 `--background` 则移至屏幕外隐藏运行。
+  sdv-dev window [--mode windowed|borderless|fullscreen] [--maximize] [--vsync on|off] [--size WxH] [--show | --background] [--no-console | --show-console] [--focus]
+      无需重启游戏，运行中同帧原子切换窗口模式、工作区最大化（自动同步重建 `@Game1.screen`）、开关 VSync、调整分辨率，或秒切前后台/隐藏控制台！
   sdv-dev restart --project <dir> [--isolated | --full-mods] [--extra-mods Id1,Id2] [--no-console] [--same-desktop | --background] --test-world
       先执行 check+build（失败不关原游戏），通过后无锁暂存并在旧进程退出后自动替换 DLL；加载超过 10s 时实时向 stderr 输出心跳进度！
   sdv-dev reload --project <dir> [--tier auto|patch|remount]           零重启热更 C# 代码（0.15s 原地改方法体保状态 / 0.3s 结构变更自动重挂载）与 CP 包
@@ -3498,9 +3602,9 @@ OPTIONS:
 
 用法：
   sdv-dev bench [--ticks 300 | --seconds 5] [--walk-dir right|left|up|down|circle] [--zoom 1.05] [--godmode]
-      在游戏进程内直接采样 `Game1._draw`（含全屏后处理 Shader）与 `Game1._update` 精确微秒耗时，不受外部管道通信延迟干扰：
-      - 直接输出 `{ avgFps, onePercentLowFps, frameMs, p99FrameMs, drawMs, p99DrawMs, updateMs, gcGen0, allocMbPerSec, zoom, screenSize, viewportSize }`；
-      - 传 `--zoom` 时自动安全重建 `@Game1.screen` 缓冲并在压测结束后自动还原原缩放；传 `--walk-dir` 时自动挂无敌边走边测卷轴渲染帧率！
+      在游戏进程内直接采样 `Game1._draw`、`Game1._update` 与 OpenGL `GraphicsDevice.Present()` 精确微秒耗时，不受外部管道延迟干扰：
+      - 直接输出 `{ avgFps, onePercentLowFps, frameMs, drawMs, updateMs, presentWaitMs, p95PresentWaitMs, windowMode, vsyncEnabled, isWindowActive, hotReloadGeneration, bottleneck, warnings }`；
+      - 自动识别 `PRESENT_OR_VSYNC_STALL`（高刷屏有边框窗口 DWM VSync 分频锁帧 vs GPU 带宽饱和）、`DRAW_BOUND`、`UPDATE_BOUND`、后台失焦限帧与热补丁脏态提示！
   sdv-dev profile [--seconds 5] [--top 12]
       按需动态注入临时计时探针（采样完立即 `UnpatchAll`，平时 0 开销）：输出耗时最高的 Top N SMAPI 事件回调与 Harmony 补丁方法！
   sdv-dev asset <TargetAsset> [--key <EntryKeyOrKeyword>] [--export <out.json|out.png>] [--cp-trace] [-n 10]
@@ -3594,13 +3698,13 @@ OPTIONS:
             "--entry", "--export", "--extra-mods", "--facing-up", "--facing", "--file", "--file-id", "--file-name", "--flash", "--focus", "--force", "--friendship", "--full-mods", "--full-reload", "--full",
             "--game-domain", "--game-path", "--gamepad", "--get", "--github", "--give", "--godmode", "--grep", "--grid", "--headless", "--heal", "--help", "--hide", "--hide-console", "--hold", "--hover", "--id", "--idle-timeout", "--il", "--include-back", "--instructions", "--interval-ms", "--interval-ticks", "--invincible", "--isolated",
             "--json", "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key", "--key-status", "--keys", "--kind", "--layer", "--level", "--limit", "--lines", "--list-assets", "--list",
-            "--mail", "--match", "--min-version", "--mod", "--mode", "--mods-path", "--money", "--move", "--ms", "--name", "--near", "--new-file", "--new-test-save", "--nexus-id",
+            "--mail", "--match", "--maximize", "--min-version", "--mod", "--mode", "--mods-path", "--money", "--move", "--ms", "--name", "--near", "--new-file", "--new-test-save", "--nexus-id",
             "--no-archive", "--no-back", "--no-bbox", "--no-bypass-festival", "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save", "--no-update-version", "--no-window", "--off", "--offline", "--optional",
             "--out", "--output", "--pan", "--pan-test", "--place", "--power", "--prefab", "--preset", "--press", "--profile", "--project", "--rect", "--refill", "--reload-map",
             "--reset", "--reset-test-world", "--response", "--right-click", "--same-desktop", "--save", "--scale", "--screen", "--script-b64", "--script", "--scroll", "--search",
             "--season", "--seconds", "--set", "--set-key", "--settle-ticks", "--show", "--show-console", "--show-paths", "--single-target", "--size", "--skip-check", "--skip-events", "--skip", "--spec", "--speed", "--status", "--stdin", "--step",
             "--tail", "--tap", "--target", "--test-world", "--theme", "--ticks", "--tier", "--tile-size", "--time", "--timeout", "--tool", "--top", "--tour", "--trace",
-            "--ui", "--ui-overlay", "--unpack", "--until-ready", "--use-tool", "--version", "--visible", "--walk", "--walk-dir", "--weather", "--with-mods", "--xy", "--year", "--zip", "--zoom",
+            "--ui", "--ui-overlay", "--unpack", "--until-ready", "--use-tool", "--version", "--visible", "--vsync", "--walk", "--walk-dir", "--weather", "--window-mode", "--with-mods", "--xy", "--year", "--zip", "--zoom",
             "-a", "-c", "-C", "-d", "-e", "-f", "-F", "-g", "-h", "-k", "-l", "-m", "-n", "-o", "-p", "-r", "-s", "-t", "-w", "-y", "-z", "-"
         };
 
@@ -3612,7 +3716,7 @@ OPTIONS:
             "--focus", "--force", "--full", "--full-mods", "--full-reload", "--godmode", "--grid", "--headless", "--heal", "--help", "-h",
             "--hide", "--hide-console", "--il", "--include-back", "--instructions", "--isolated", "--json",
             "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key-status",
-            "--list", "--list-assets", "--new-file", "--new-test-save", "--no-archive", "--no-back", "--no-bbox", "--no-bypass-festival",
+            "--list", "--list-assets", "--maximize", "--new-file", "--new-test-save", "--no-archive", "--no-back", "--no-bbox", "--no-bypass-festival",
             "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save",
             "--no-update-version", "--no-window", "--off", "--offline", "--optional", "--pan-test", "--refill",
             "--reload-map", "--reset", "--reset-test-world", "--same-desktop", "--save", "--show", "--show-console",
@@ -3644,7 +3748,12 @@ OPTIONS:
             ["--direction"] = "`--walk-dir`",
             ["--dir-walk"] = "`--walk-dir`",
             ["--remount"] = "`--tier remount` or `--full-reload`",
-            ["--hot"] = "`--tier patch`"
+            ["--hot"] = "`--tier patch`",
+            ["--maximized"] = "`--maximize`",
+            ["--no-vsync"] = "`--vsync off`",
+            ["--borderless"] = "`--mode borderless` (on `window`) or `--window-mode borderless` (on `start`)",
+            ["--fullscreen"] = "`--mode fullscreen` (on `window`) or `--window-mode fullscreen` (on `start`)",
+            ["--windowed"] = "`--mode windowed` (on `window`) or `--window-mode windowed` (on `start`)"
         };
 
         private static void ValidateNoUnknownGlobalFlags(string cmd, string[] args)

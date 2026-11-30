@@ -167,7 +167,9 @@ namespace SdvKb.Build
             CommitBaselineSnapshot(baseline, compiledPeBytes);
         }
 
-        public static void CommitBaselineSnapshot(HotReloadBaseline baseline, byte[] compiledPeBytes)
+        public const int MaxRetainedBaselinesPerMod = 16;
+
+        public static void CommitBaselineSnapshot(HotReloadBaseline baseline, byte[] compiledPeBytes, string? explicitProtectedMvid = null)
         {
             string dir = GetBaselinesDir();
             string safeId = SanitizeFileToken(baseline.UniqueId);
@@ -181,14 +183,28 @@ namespace SdvKb.Build
                 JsonSerializer.Serialize(baseline, new JsonSerializerOptions { WriteIndented = false }),
                 new UTF8Encoding(false));
 
-            // 仅保留同一 UniqueID 最近 5 个版本的基线快照，避免长期开发产生无用磁盘堆积
+            // 保留同一 UniqueID 最近 16 个版本的基线快照，并强制豁免保护当前运行中 SMAPI 会话正在使用的 activeMvid！
+            // （防止游戏长开期间连续跑超过 16 次 `sdv-dev build` 把当前活跃程序集的基线冲掉而丢失 Tier-1 增量锚点）
             try
             {
+                string? activeMvid = !string.IsNullOrWhiteSpace(explicitProtectedMvid)
+                    ? explicitProtectedMvid
+                    : TryProbeActiveRunningMvid(baseline.UniqueId);
+
+                string? protectedJsonName = !string.IsNullOrWhiteSpace(activeMvid)
+                    ? $"{safeId}.{activeMvid}.baseline.json"
+                    : null;
+                string currentJsonName = Path.GetFileName(jsonPath);
+
                 var oldBaselines = Directory.GetFiles(dir, $"{safeId}.*.baseline.json")
                     .Select(p => new FileInfo(p))
+                    .Where(fi =>
+                        !fi.Name.Equals(currentJsonName, StringComparison.OrdinalIgnoreCase) &&
+                        (protectedJsonName == null || !fi.Name.Equals(protectedJsonName, StringComparison.OrdinalIgnoreCase)))
                     .OrderByDescending(fi => fi.LastWriteTimeUtc)
-                    .Skip(5)
+                    .Skip(MaxRetainedBaselinesPerMod - 1)
                     .ToList();
+
                 foreach (var oldFi in oldBaselines)
                 {
                     string stem = oldFi.FullName.Substring(0, oldFi.FullName.Length - ".baseline.json".Length);
@@ -197,6 +213,26 @@ namespace SdvKb.Build
                 }
             }
             catch { }
+        }
+
+        private static string? TryProbeActiveRunningMvid(string uniqueId)
+        {
+            try
+            {
+                if (Live.LiveGameController.FindRunningSmapiProcess() == null)
+                    return null;
+
+                string req = JsonSerializer.Serialize(new { action = "hot_reload_probe", uniqueId });
+                var (connected, respJson, _) = Live.BridgeClient.TrySendJson(req, connectTimeoutMs: 350);
+                if (!connected || string.IsNullOrWhiteSpace(respJson))
+                    return null;
+
+                using var doc = JsonDocument.Parse(respJson);
+                if (doc.RootElement.TryGetProperty("activeModuleVersionId", out var mvEl) && mvEl.ValueKind == JsonValueKind.String)
+                    return mvEl.GetString();
+            }
+            catch { }
+            return null;
         }
 
         public static (string? AssemblyName, string? ModuleVersionId) TryGetLatestBaselineInfo(string uniqueId)
@@ -654,6 +690,13 @@ namespace SdvKb.Build
                 return true;
             }
 
+            // B2. 向上传播短小可内联方法的模组内调用方（防止 Release JIT 启动期已将 <80 token 的非虚小函数内联进上层调用方机器码而绕过入口跳板！）
+            if (!PropagateInlinableCallersInMod(userSyntaxTrees, fullCompilation, modifiedMethods, out string inlineEscalateReason))
+            {
+                reason = inlineEscalateReason;
+                return false;
+            }
+
             // C. 生成 Tier-1 微型补丁源码并针对 Publicize 后的当前运行程序集镜像编译
             var addedStaticMap = new Dictionary<IMethodSymbol, string>(SymbolEqualityComparer.Default);
             for (int i = 0; i < addedMethods.Count; i++)
@@ -776,6 +819,89 @@ namespace SdvKb.Build
             reason = $"In-place hot-patched {modifiedMethods.Count} method(s)" +
                      (addedMethods.Count > 0 ? $" + {addedMethods.Count} helper(s)" : string.Empty) +
                      " with zero instance state loss.";
+            return true;
+        }
+
+        private static bool PropagateInlinableCallersInMod(
+            List<SyntaxTree> userSyntaxTrees,
+            CSharpCompilation compilation,
+            List<(MethodDeclarationSyntax Syntax, IMethodSymbol Symbol)> modifiedMethods,
+            out string escalateReason)
+        {
+            escalateReason = string.Empty;
+            var modifiedSet = new HashSet<IMethodSymbol>(modifiedMethods.Select(m => m.Symbol), SymbolEqualityComparer.Default);
+            var callersByCallee = new Dictionary<IMethodSymbol, List<(SyntaxNode CallerDecl, ISymbol CallerSym)>>(SymbolEqualityComparer.Default);
+
+            foreach (var tree in userSyntaxTrees)
+            {
+                var sem = compilation.GetSemanticModel(tree);
+                var root = (CompilationUnitSyntax)tree.GetRoot();
+                foreach (var memberDecl in root.DescendantNodes().Where(n =>
+                    n is MethodDeclarationSyntax || n is ConstructorDeclarationSyntax || n is AccessorDeclarationSyntax))
+                {
+                    ISymbol? callerSym = sem.GetDeclaredSymbol(memberDecl);
+                    if (callerSym == null)
+                        continue;
+
+                    foreach (var inv in memberDecl.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                    {
+                        var targetSym = (sem.GetSymbolInfo(inv).Symbol ?? sem.GetSymbolInfo(inv).CandidateSymbols.FirstOrDefault()) as IMethodSymbol;
+                        if (targetSym == null)
+                            continue;
+                        targetSym = targetSym.OriginalDefinition;
+                        if (!SymbolEqualityComparer.Default.Equals(targetSym.ContainingAssembly, compilation.Assembly))
+                            continue;
+
+                        if (!callersByCallee.TryGetValue(targetSym, out var list))
+                        {
+                            list = new List<(SyntaxNode, ISymbol)>();
+                            callersByCallee[targetSym] = list;
+                        }
+                        list.Add((memberDecl, callerSym));
+                    }
+                }
+            }
+
+            var queue = new Queue<(MethodDeclarationSyntax Syntax, IMethodSymbol Symbol)>(modifiedMethods);
+            int hops = 0;
+            while (queue.Count > 0 && hops < 32)
+            {
+                hops++;
+                var (curSyntax, curSym) = queue.Dequeue();
+
+                // 仅当方法非虚（或所在类 sealed / 方法 static / private）且方法体较小（<= 90 个词法 Token，处于 CoreCLR Release JIT 内联半径内）时才需向上传染调用方
+                bool potentiallyInlined = (!curSym.IsVirtual && !curSym.IsOverride && !curSym.IsAbstract) || curSym.IsSealed || curSym.ContainingType.IsSealed;
+                int bodyTokens = (curSyntax.Body?.DescendantTokens().Count() ?? 0) + (curSyntax.ExpressionBody?.DescendantTokens().Count() ?? 0);
+                if (!potentiallyInlined || bodyTokens > 90)
+                    continue;
+
+                if (!callersByCallee.TryGetValue(curSym.OriginalDefinition, out var callers))
+                    continue;
+
+                foreach (var (callerDecl, callerSym) in callers)
+                {
+                    if (callerDecl is not MethodDeclarationSyntax callerMethodSyntax || callerSym is not IMethodSymbol callerMethodSym)
+                    {
+                        escalateReason = $"Inlinable method `{curSym.ContainingType.Name}.{curSym.Name}` is called from constructor/accessor `{callerSym.Name}`.";
+                        return false;
+                    }
+
+                    if (modifiedSet.Contains(callerMethodSym))
+                        continue;
+
+                    if (!CheckMethodEligibleForTier1(callerMethodSyntax, callerMethodSym, isNewlyAdded: false, out string whyNot))
+                    {
+                        escalateReason = $"Inlinable method `{curSym.ContainingType.Name}.{curSym.Name}` is inlined into `{callerMethodSym.Name}` ({whyNot})";
+                        return false;
+                    }
+
+                    modifiedSet.Add(callerMethodSym);
+                    var entry = (callerMethodSyntax, callerMethodSym);
+                    modifiedMethods.Add(entry);
+                    queue.Enqueue(entry);
+                }
+            }
+
             return true;
         }
 

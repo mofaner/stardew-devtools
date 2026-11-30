@@ -39,6 +39,8 @@ namespace SdvDevBridge
         public List<long> FrameIntervalTicks { get; } = new List<long>(1024);
         public List<long> DrawDurationTicks { get; } = new List<long>(1024);
         public List<long> UpdateDurationTicks { get; } = new List<long>(1024);
+        public List<long> PresentWaitDurationTicks { get; } = new List<long>(1024);
+        public long CurrentFrameUpdateTicks;
         public long LastDrawEndTimestamp;
         public long StartAllocBytes;
         public int StartGen0;
@@ -171,7 +173,10 @@ namespace SdvDevBridge
 
             long elapsed = Stopwatch.GetTimestamp() - __state;
             if (elapsed >= 0)
+            {
                 s.UpdateDurationTicks.Add(elapsed);
+                s.CurrentFrameUpdateTicks += elapsed;
+            }
         }
 
         private static void BenchDrawPrefix(out long __state)
@@ -199,8 +204,13 @@ namespace SdvDevBridge
             {
                 long interval = now - s.LastDrawEndTimestamp;
                 if (interval > 0)
+                {
                     s.FrameIntervalTicks.Add(interval);
+                    long presentTicks = Math.Max(0L, interval - Math.Max(0L, drawElapsed) - s.CurrentFrameUpdateTicks);
+                    s.PresentWaitDurationTicks.Add(presentTicks);
+                }
             }
+            s.CurrentFrameUpdateTicks = 0L;
             s.LastDrawEndTimestamp = now;
         }
 
@@ -236,6 +246,7 @@ namespace SdvDevBridge
                     session.StartGen0 = GC.CollectionCount(0);
                     session.StartGen1 = GC.CollectionCount(1);
                     session.StartGen2 = GC.CollectionCount(2);
+                    session.CurrentFrameUpdateTicks = 0L;
                     session.LastDrawEndTimestamp = Stopwatch.GetTimestamp();
                     session.WallClock.Restart();
                 }
@@ -315,12 +326,69 @@ namespace SdvDevBridge
             var (avgFrameMs, p95FrameMs, p99FrameMs, maxFrameMs) = ComputeTimingPercentilesMs(session.FrameIntervalTicks, tickToMs);
             var (avgDrawMs, p95DrawMs, p99DrawMs, maxDrawMs) = ComputeTimingPercentilesMs(session.DrawDurationTicks, tickToMs);
             var (avgUpdateMs, p95UpdateMs, p99UpdateMs, maxUpdateMs) = ComputeTimingPercentilesMs(session.UpdateDurationTicks, tickToMs);
+            var (_, p95PresentSampleMs, _, _) = ComputeTimingPercentilesMs(session.PresentWaitDurationTicks, tickToMs);
+
+            // MonoGame DesktopGL (OpenGL) 下，`Game1._draw` 只反映 CPU 渲染命令提交耗时；
+            // 真正的 GPU 管线冲洗等待与有边框窗口 DWM / VSync 垂直同步分频阻塞（如 165Hz 屏锁 41.25 FPS）全部落在 `GraphicsDevice.Present()` 中！
+            double presentWaitMs = Math.Max(0.0, avgFrameMs - avgDrawMs - avgUpdateMs);
+            double p95PresentWaitMs = session.PresentWaitDurationTicks.Count > 0
+                ? p95PresentSampleMs
+                : Math.Max(0.0, p95FrameMs - avgDrawMs - avgUpdateMs);
 
             int renderedFrames = session.DrawDurationTicks.Count;
             double avgFps = avgFrameMs > 0
                 ? 1000.0 / avgFrameMs
                 : (renderedFrames > 0 ? renderedFrames / elapsedSec : session.SampledUpdateTicks / elapsedSec);
             double onePctLowFps = p99FrameMs > 0 ? 1000.0 / p99FrameMs : avgFps;
+            double allocMbPerSec = (allocDelta / (1024.0 * 1024.0)) / elapsedSec;
+
+            GetDisplayModeAndVsyncSnapshot(
+                out string windowMode,
+                out bool vsyncEnabled,
+                out bool isFixedTimeStep,
+                out bool isWindowActive);
+
+            int hotReloadGen = AppliedHotReloadGeneration;
+            string bottleneck = "NONE";
+            var warnings = new JArray();
+
+            if (!isWindowActive && avgFps < 55.0)
+            {
+                warnings.Add("窗口当前未聚焦 (`isWindowActive=false`)，可能触发系统或显卡驱动后台限帧；若需测量前台满血帧率可先执行 `sdv-dev window --show --focus`。");
+            }
+
+            if (avgDrawMs >= 12.0)
+            {
+                bottleneck = "DRAW_BOUND";
+                warnings.Add($"CPU 渲染提交耗时偏高 (`drawMs={avgDrawMs:0.2}ms >= 12ms`)，建议执行 `sdv-dev profile` 排查 `Rendered*` 回调与批次切换开销。");
+            }
+            else if (avgUpdateMs >= 8.0)
+            {
+                bottleneck = "UPDATE_BOUND";
+            }
+
+            if (avgUpdateMs >= 8.0)
+            {
+                warnings.Add($"主线程逻辑更新耗时偏高 (`updateMs={avgUpdateMs:0.2}ms >= 8ms`)，建议执行 `sdv-dev profile` 排查 `UpdateTicked` 与 Harmony 补丁热点。");
+            }
+
+            if (avgFps < 55.0 && (avgDrawMs + avgUpdateMs) < 10.0 && presentWaitMs > 8.0)
+            {
+                if (bottleneck == "NONE")
+                    bottleneck = "PRESENT_OR_VSYNC_STALL";
+                warnings.Add(
+                    $"帧间隔 (`frameMs={avgFrameMs:0.1}ms`, `{avgFps:0.1} FPS`) 主要阻塞在 `Present()` 等待 (`presentWaitMs={presentWaitMs:0.1}ms`)，而 CPU `drawMs+updateMs` 仅 {(avgDrawMs + avgUpdateMs):0.2}ms：可能是高刷屏有边框窗口触发了 Windows DWM 垂直同步分频锁（建议关闭窗口 VSync：`sdv-dev window --vsync off` 或切无边框 `--mode borderless`），或 GPU 显存带宽饱和。");
+            }
+
+            if (allocMbPerSec >= 4.0)
+            {
+                warnings.Add($"检测到高频托管内存分配 (`allocMbPerSec={allocMbPerSec:0.2} MB/s`, `gcGen0={gen0}`)，建议排查每帧 LINQ、闭包捕获、装箱或临时集合分配。");
+            }
+
+            if (hotReloadGen > 0)
+            {
+                warnings.Add("当前会话包含热重载补丁，改功能/看画面无需重启，但发版前最终性能签收建议冷启动复核。");
+            }
 
             var resp = new JObject
             {
@@ -342,11 +410,20 @@ namespace SdvDevBridge
                 ["p95UpdateMs"] = Math.Round(p95UpdateMs, 3),
                 ["p99UpdateMs"] = Math.Round(p99UpdateMs, 3),
                 ["maxUpdateMs"] = Math.Round(maxUpdateMs, 3),
+                ["presentWaitMs"] = Math.Round(presentWaitMs, 3),
+                ["p95PresentWaitMs"] = Math.Round(p95PresentWaitMs, 3),
                 ["gcGen0"] = gen0,
                 ["gcGen1"] = gen1,
                 ["gcGen2"] = gen2,
                 ["allocatedMb"] = Math.Round(allocDelta / (1024.0 * 1024.0), 2),
-                ["allocMbPerSec"] = Math.Round((allocDelta / (1024.0 * 1024.0)) / elapsedSec, 2),
+                ["allocMbPerSec"] = Math.Round(allocMbPerSec, 2),
+                ["windowMode"] = windowMode,
+                ["vsyncEnabled"] = vsyncEnabled,
+                ["isFixedTimeStep"] = isFixedTimeStep,
+                ["isWindowActive"] = isWindowActive,
+                ["hotReloadGeneration"] = hotReloadGen,
+                ["bottleneck"] = bottleneck,
+                ["warnings"] = warnings,
                 ["zoom"] = Math.Round(session.MeasuredZoom, 3),
                 ["screenSize"] = session.MeasuredScreenSize,
                 ["renderTargetSize"] = session.MeasuredRenderTargetSize,

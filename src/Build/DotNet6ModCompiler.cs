@@ -854,15 +854,27 @@ namespace SdvEvalDynamic
         private static MetadataReference? GetOrLoadModReferenceZeroLock(string dllPath)
         {
             string full = Path.GetFullPath(dllPath);
-            DateTime writeUtc = File.GetLastWriteTimeUtc(full);
+            string hotSidecar = full + ".hotreload_latest";
+            string readPath = full;
+            if (File.Exists(hotSidecar))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(hotSidecar) >= File.GetLastWriteTimeUtc(full))
+                        readPath = hotSidecar;
+                }
+                catch { }
+            }
+
+            DateTime writeUtc = File.GetLastWriteTimeUtc(readPath);
             lock (RefCacheLock)
             {
-                if (ExtraModRefCache.TryGetValue(full, out var hit) && hit.WriteUtc == writeUtc)
+                if (ExtraModRefCache.TryGetValue(readPath, out var hit) && hit.WriteUtc == writeUtc)
                     return hit.Ref;
 
-                var created = TryCreateMetadataReferenceZeroLock(full);
+                var created = TryCreateMetadataReferenceZeroLock(readPath);
                 if (created != null)
-                    ExtraModRefCache[full] = (writeUtc, created);
+                    ExtraModRefCache[readPath] = (writeUtc, created);
                 return created;
             }
         }
@@ -1141,6 +1153,10 @@ namespace SdvEvalDynamic
             {
                 try { File.Delete(oldFile); } catch { /* 仍被当前运行中的进程占用，留待下次清理 */ }
             }
+            foreach (var hotSidecar in Directory.GetFiles(targetDir, "*.hotreload_latest", SearchOption.AllDirectories))
+            {
+                try { File.Delete(hotSidecar); } catch { }
+            }
         }
 
         private static void PruneDeletedFilesInTarget(string srcDir, string dstDir)
@@ -1201,6 +1217,7 @@ namespace SdvEvalDynamic
                     continue;
                 }
                 if (fileName.IndexOf(".old_locked_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    fileName.EndsWith(".hotreload_latest", StringComparison.OrdinalIgnoreCase) ||
                     fileName.Equals("sdv-project.json", StringComparison.OrdinalIgnoreCase) ||
                     fileName.Equals("sdv-project.local.json", StringComparison.OrdinalIgnoreCase) ||
                     fileName.Equals(".gitignore", StringComparison.OrdinalIgnoreCase) ||

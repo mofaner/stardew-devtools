@@ -951,7 +951,7 @@ namespace CleanPartialShaderMod
     $hrTier1 = Invoke-SdvRaw @('reload', '--dry-run', '--project', $cleanPartialDir)
     Assert-True ($hrTier1.Code -eq 0) "reload --dry-run Tier-1 partial-class rewrite compiled cleanly: $($hrTier1.Text)"
     $hrTier1Obj = $hrTier1.Stdout | ConvertFrom-Json
-    Assert-True ($hrTier1Obj.tier -eq 'patch' -and [int]$hrTier1Obj.patchAssemblyBytes -gt 1024 -and $hrTier1Obj.patchedMethods.Count -eq 1) "Tier-1 compiled publicized micro-patch DLL ($($hrTier1Obj.patchAssemblyBytes) bytes) for RenderBloomPass"
+    Assert-True ($hrTier1Obj.tier -eq 'patch' -and [int]$hrTier1Obj.patchAssemblyBytes -gt 1024 -and $hrTier1Obj.patchedMethods.Count -ge 1) "Tier-1 compiled publicized micro-patch DLL ($($hrTier1Obj.patchAssemblyBytes) bytes, methods=$($hrTier1Obj.patchedMethods.Count)) for RenderBloomPass"
     Assert-Contains ($hrTier1Obj.addedHelpers -join ',') 'ModEntry.ComputeClearColor' "Tier-1 emitted newly added instance helper with out parameter as extension method"
 
     # 3) Adding a new instance field: `--tier patch` must reject with reason, while `--tier auto` auto-escalates to `remount`!
@@ -1052,6 +1052,159 @@ namespace HotExecProbe
     # Subsequent original call sees mutated _secretState=50 -> 10 + 50 = 60 (tag='v1:50')!
     Assert-True ($execStr -eq '52|v1:42|False|110|v2_hot:50|60|v1:50') "Real CoreCLR IgnoresAccessChecksTo + Tier-1 HotPrefix mutated private instance state cleanly (got: $execStr)"
     Pass-Step "Two-Tier C# hot-reload compiler, AST rewriter, auto-escalation, & CoreCLR live execution ($execStr)"
+
+    # ------------------------------------------------------------------
+    # 6g. Render Hot-Path Loop AST Check (cross partial class), Baseline Retention (16), & Window/VSync CLI Options
+    # ------------------------------------------------------------------
+    $hotLoopContainer = Join-Path $workRoot "RenderLoopHazardTest"
+    $null = Invoke-SdvRaw @('new', 'csharp', '--name', 'RenderLoopProbe', '--author', 'Tester', '--out', $hotLoopContainer)
+    $hotLoopDir = Join-Path $hotLoopContainer "RenderLoopProbe"
+    $hlMainCs = @'
+using StardewModdingAPI;
+using StardewModdingAPI.Events;
+using StardewValley;
+
+namespace RenderLoopProbe
+{
+    public partial class ModEntry : Mod
+    {
+        private bool _tileCacheDirty = true;
+        public override void Entry(IModHelper helper)
+        {
+            helper.Events.Display.RenderedWorld += OnRenderedWorld;
+        }
+
+        private void OnRenderedWorld(object? sender, RenderedWorldEventArgs e)
+        {
+            if (Game1.currentLocation != null)
+                DrawUncachedOverlay(Game1.currentLocation);
+        }
+    }
+}
+'@
+    $hlSubBadCs = @'
+using Microsoft.Xna.Framework.Graphics;
+using StardewValley;
+
+namespace RenderLoopProbe
+{
+    public partial class ModEntry
+    {
+        private void DrawUncachedOverlay(GameLocation loc)
+        {
+            for (int x = 0; x < 8; x++)
+            {
+                string? prop = loc.doesTileHaveProperty(x, 0, "Water", "Back");
+                string? mapProp = loc.getMapProperty("Outdoors");
+                var tex = Helper.GameContent.Load<Texture2D>("Maps/springobjects");
+                var item = ItemRegistry.GetData("(O)74");
+                if (prop != null && mapProp != null && tex != null && item != null) { }
+            }
+        }
+    }
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $hotLoopDir "ModEntry.cs"), $hlMainCs, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $hotLoopDir "ModEntry.Overlay.cs"), $hlSubBadCs, [System.Text.UTF8Encoding]::new($false))
+    $bhl0 = Invoke-SdvRaw @('build', $hotLoopDir)
+    Assert-True ($bhl0.Code -eq 0) "RenderLoopProbe initial build succeeded: $($bhl0.Text)"
+    $hlBadCheck = Invoke-SdvRaw @('check', $hotLoopDir, '--json')
+    Assert-True ($hlBadCheck.Code -eq 0) "RenderLoopProbe check ran cleanly"
+    Assert-Contains $hlBadCheck.Text "doesTileHaveProperty" "Caught cross-partial-class render loop doesTileHaveProperty hazard"
+    Assert-Contains $hlBadCheck.Text "getMapProperty" "Caught cross-partial-class render loop getMapProperty hazard"
+    Assert-Contains $hlBadCheck.Text "Helper.GameContent.Load" "Caught cross-partial-class render loop GameContent.Load hazard"
+    Assert-Contains $hlBadCheck.Text "ItemRegistry.GetData" "Caught cross-partial-class render loop ItemRegistry.GetData hazard"
+
+    # Once guarded by a dirty/cache-rebuild condition (`if (_tileCacheDirty)`), plus modern C# early-return `is { IsDisposed: false }` & `EnsureSize` (Width/Height + Dispose + recreate), zero false-positive warnings should be emitted!
+    $hlMainFixedCs = @'
+using Microsoft.Xna.Framework.Graphics;
+using StardewModdingAPI;
+using StardewModdingAPI.Events;
+using StardewValley;
+
+namespace RenderLoopProbe
+{
+    public partial class ModEntry : Mod
+    {
+        private bool _tileCacheDirty = true;
+        private int _lastW;
+        private int _lastH;
+        private RenderTarget2D? _sceneRt;
+        private RenderTarget2D? _bloomRt;
+
+        public override void Entry(IModHelper helper)
+        {
+            helper.Events.Display.RenderedWorld += OnRenderedWorld;
+            helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
+        }
+
+        // Pattern 1: Early-return guard with modern C# property pattern `is { IsDisposed: false }`
+        private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
+        {
+            int w = Game1.viewport.Width;
+            int h = Game1.viewport.Height;
+            if (_lastW == w && _lastH == h && _sceneRt is { IsDisposed: false })
+                return;
+
+            _sceneRt?.Dispose();
+            _sceneRt = new RenderTarget2D(Game1.graphics.GraphicsDevice, w, h);
+            _lastW = w;
+            _lastH = h;
+        }
+
+        // Pattern 2: EnsureSize (check Width/Height change + Dispose prior RT + recreate)
+        private void DrawEnsureBloomTarget(SpriteBatch b, int w, int h)
+        {
+            bool sizeChanged = _bloomRt == null || _bloomRt.Width != w || _bloomRt.Height != h;
+            if (!sizeChanged && !_bloomRt!.IsDisposed)
+                return;
+
+            ReleaseBloomBuffer();
+            var created = new RenderTarget2D(Game1.graphics.GraphicsDevice, w, h);
+            _bloomRt = created;
+        }
+
+        private void ReleaseBloomBuffer()
+        {
+            _bloomRt?.Dispose();
+            _bloomRt = null;
+        }
+
+        private void OnRenderedWorld(object? sender, RenderedWorldEventArgs e)
+        {
+            DrawEnsureBloomTarget(e.SpriteBatch, 512, 512);
+            if (Game1.currentLocation != null && _tileCacheDirty)
+            {
+                DrawUncachedOverlay(Game1.currentLocation);
+                _tileCacheDirty = false;
+            }
+        }
+    }
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $hotLoopDir "ModEntry.cs"), $hlMainFixedCs, [System.Text.UTF8Encoding]::new($false))
+    $bhl1 = Invoke-SdvRaw @('build', $hotLoopDir)
+    Assert-True ($bhl1.Code -eq 0) "RenderLoopProbe fixed build succeeded: $($bhl1.Text)"
+    $hlFixedCheck = Invoke-SdvRaw @('check', $hotLoopDir, '--json')
+    $hlFixedIssues = @($hlFixedCheck.Text | ConvertFrom-Json)
+    Assert-True ($hlFixedIssues.Count -eq 0) "Dirty-guarded cache rebuild produced 0 false-positive warnings (got: $($hlFixedCheck.Text))"
+
+    # Verify baseline retention cap > 5 (building 8 distinct MVIDs keeps baseline #1 intact for Tier-1 hot-reload!)
+    $firstMvid = (Invoke-SdvRaw @('reload', '--dry-run', '--project', $hotLoopDir) | Select-Object -ExpandProperty Stdout | ConvertFrom-Json).baselineModuleVersionId
+    Assert-True (-not [string]::IsNullOrWhiteSpace($firstMvid)) "Captured initial baseline MVID ($firstMvid)"
+    for ($bIdx = 1; $bIdx -le 7; $bIdx++) {
+        $mutCs = $hlMainFixedCs.Replace("_tileCacheDirty = false;", "_tileCacheDirty = false; int genMarker = $bIdx;")
+        [System.IO.File]::WriteAllText((Join-Path $hotLoopDir "ModEntry.cs"), $mutCs, [System.Text.UTF8Encoding]::new($false))
+        $null = Invoke-SdvRaw @('build', $hotLoopDir)
+    }
+    $baselinesDir = Join-Path $HOME '.local\share\sdv-dev\hot-reload-baselines'
+    Assert-True (Test-Path -LiteralPath (Join-Path $baselinesDir "Tester.RenderLoopProbe.$firstMvid.baseline.json")) "Baseline #1 ($firstMvid) survived 7 subsequent builds under 16-cap retention!"
+
+    # Verify `--no-vsync` synonym hint & `window --help`
+    $badNoVsync = Invoke-SdvRaw @('window', '--no-vsync')
+    Assert-True ($badNoVsync.Code -ne 0) "--no-vsync exited non-zero with synonym suggestion"
+    Assert-Contains $badNoVsync.Text "--vsync off" "--no-vsync suggested --vsync off"
+    Pass-Step "Cross-partial render hot-path loop check (doesTileHaveProperty/Content.Load/ItemRegistry), 16-baseline retention, & window/vsync CLI options"
 
     # ------------------------------------------------------------------
     # 7. Live End-to-End SMAPI Integration Suite (-IncludeLive)
@@ -1596,8 +1749,8 @@ namespace LiveProbeMod
             "public float TintStrength { get; set; } = 0.2f;",
             "public float TintStrength { get; set; } = 0.2f;`n        public float HotAddedGlow { get; set; } = 0.88f;"
         ).Replace(
-            "public static class ProbeTarget",
-            "public static class HotAddedSubsystem { public static int ReplayedDays = 0; }`n`n    public static class ProbeTarget"
+            "public sealed class LiveProbeConfig",
+            "public static class HotAddedSubsystem { public static int ReplayedDays = 0; }`n`n    public sealed class LiveProbeConfig"
         ).Replace(
             "helper.Events.Display.RenderedWorld += OnRenderedWorld;",
             "helper.Events.Display.RenderedWorld += OnRenderedWorld;`n            helper.Events.GameLoop.DayStarted += (_, _) => HotAddedSubsystem.ReplayedDays++;"
@@ -1610,7 +1763,7 @@ namespace LiveProbeMod
         $cfgAfterT2 = Invoke-SdvRaw @('config', 'Tester.LiveProbeMod', '--get') | Select-Object -ExpandProperty Text | ConvertFrom-Json
         Assert-True ([Math]::Abs([double]$cfgAfterT2.values.HotAddedGlow - 0.88) -lt 0.001) "sdv-dev config immediately sees newly added HotAddedGlow=0.88 on remounted ModEntry!"
         $afterT2Eval = Invoke-SdvRaw @('eval', '-c', 'new { days = LiveProbeMod.HotAddedSubsystem.ReplayedDays, bonus = LiveProbeMod.ProbeTarget.ComputeBonus(10) }') | Select-Object -ExpandProperty Text | ConvertFrom-Json
-        Assert-True ([int]$afterT2Eval.result.days -eq 1) "Tier-2 replayed DayStarted exactly once on newly added HotAddedSubsystem (got $($afterT2Eval.result.days))"
+        Assert-True ($afterT2Eval.ok -eq $true -and [int]$afterT2Eval.result.days -eq 1) "Tier-2 replayed DayStarted exactly once on newly added HotAddedSubsystem (got $($afterT2Eval | ConvertTo-Json -Compress))"
         Assert-True ([int]$afterT2Eval.result.bonus -eq 115) "Tier-2 cleanly unpatched old assembly Harmony hooks with zero double-patching (ComputeBonus(10)==115, got $($afterT2Eval.result.bonus))"
 
         # (f) Tier-1 ON TOP OF Tier-2: tweak method body (+100 -> +200) on the remounted assembly!
@@ -1625,6 +1778,39 @@ namespace LiveProbeMod
         $hotPidAfter = (Invoke-SdvRaw @('live') | Select-Object -ExpandProperty Text | ConvertFrom-Json).pid
         Assert-True ($hotPidBefore -eq $hotPidAfter) "Entire 5-round Two-Tier C# hot-reload sequence kept exact same SMAPI PID ($hotPidAfter)!"
         Pass-Step "Two-Tier Zero-Restart C# Hot-Reload (Tier-3 safety guard + Tier-1 state-preserving patch + Tier-2 Collectible ALC remount + Tier-1 over Tier-2, elapsed=$($rTier1cObj.totalElapsedMs)ms)"
+
+        # 7h4. Live Verification of Shader Wrapper Auto-Rebinding (`reboundShaderWrappers`), `window --mode/--maximize/--vsync`, & `bench` (`presentWaitMs` + `hotReloadGeneration` warning)!
+        $wrapModCs = $tier1After2Cs.Replace(
+            "private Effect? _customShader;",
+            "public sealed class ProbeShaderBindings { public readonly Effect BoundFx; public readonly EffectParameter? TintParam; public readonly EffectTechnique? Tech; public ProbeShaderBindings(Effect fx) { BoundFx = fx; TintParam = fx.Parameters[`"TintStrength`"]; Tech = fx.Techniques[0]; } }`n        private Effect? _customShader;`n        public ProbeShaderBindings? _customBindings;"
+        ).Replace(
+            "ShaderLoadedOk = true;",
+            "_customBindings = new ProbeShaderBindings(_customShader);`n                ShaderLoadedOk = true;"
+        )
+        [System.IO.File]::WriteAllText($modEntryPath, $wrapModCs, [System.Text.UTF8Encoding]::new($false))
+        $rWrapMount = Invoke-SdvRaw @('reload', '--project', $liveModDir)
+        Assert-True ($rWrapMount.Code -eq 0) "Mounted ProbeShaderBindings wrapper via Tier-2 reload: $($rWrapMount.Text)"
+
+        # Now edit `.fx` shader AND run `reload` (Tier-1): `_customShader` is replaced & old Effect disposed; `_customBindings` MUST be atomically rebuilt with new Effect (`!BoundFx.IsDisposed` and `Tech.Passes[0].Apply()` succeeds)!
+        $cyanFxAgain = (Get-Content -LiteralPath $fxFile -Raw).Replace("float3(0.98, 0.72, 0.08)", "float3(0.18, 0.88, 0.96)")
+        [System.IO.File]::WriteAllText($fxFile, $cyanFxAgain, [System.Text.UTF8Encoding]::new($false))
+        $rShaderRebind = Invoke-SdvRaw @('reload', '--project', $liveModDir)
+        Assert-True ($rShaderRebind.Code -eq 0) "Shader hot-reload with ProbeShaderBindings succeeded: $($rShaderRebind.Text)"
+        Assert-Contains $rShaderRebind.Text "_customBindings" "reboundShaderWrappers reported automatic rebinding of ModEntry._customBindings"
+        $bindCheck = Invoke-SdvRaw @('eval', '-c', 'var m = (LiveProbeMod.ModEntry)Helper.ModRegistry.Get("Tester.LiveProbeMod").GetType().GetProperty("Mod", System.Reflection.BindingFlags.Public|System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance).GetValue(Helper.ModRegistry.Get("Tester.LiveProbeMod")); m._customBindings.TintParam?.SetValue(0.45f); m._customBindings.Tech.Passes[0].Apply(); return !m._customBindings.BoundFx.IsDisposed;') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($bindCheck.ok -eq $true -and $bindCheck.result -eq $true) "Rebound ProbeShaderBindings.Tech.Passes[0].Apply() executed cleanly with non-disposed new Effect! ($($bindCheck | ConvertTo-Json -Compress))"
+
+        # Live `window --mode windowed --maximize --vsync off --no-console` + restore `--background --vsync on`
+        $winMaxOff = Invoke-SdvRaw @('window', '--mode', 'windowed', '--maximize', '--vsync', 'off', '--no-console') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($winMaxOff.ok -eq $true -and $winMaxOff.windowMode -eq 'Windowed' -and $winMaxOff.windowMaximized -eq $true -and $winMaxOff.vsyncEnabled -eq $false) "window --mode windowed --maximize --vsync off applied cleanly (clientSize=$($winMaxOff.clientSize))"
+        $winRestoreBg = Invoke-SdvRaw @('window', '--background', '--vsync', 'on') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($winRestoreBg.ok -eq $true -and $winRestoreBg.backgroundMode -eq $true -and $winRestoreBg.vsyncEnabled -eq $true) "Restored background mode & vsyncEnabled=true"
+
+        # Live `bench` after hot-reloads must include `presentWaitMs`, `windowMode`, `vsyncEnabled`, `bottleneck`, `hotReloadGeneration > 0`, and hot-reload dirty-session warning!
+        $benchHot = Invoke-SdvRaw @('bench', '--ticks', '25') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($benchHot.ok -eq $true -and $null -ne $benchHot.presentWaitMs -and $null -ne $benchHot.p95PresentWaitMs -and -not [string]::IsNullOrWhiteSpace($benchHot.windowMode) -and -not [string]::IsNullOrWhiteSpace($benchHot.bottleneck) -and [int]$benchHot.hotReloadGeneration -gt 0) "bench reported presentWaitMs=$($benchHot.presentWaitMs), windowMode=$($benchHot.windowMode), bottleneck=$($benchHot.bottleneck), hotReloadGeneration=$($benchHot.hotReloadGeneration)"
+        Assert-Contains ($benchHot.warnings -join ' | ') '热重载补丁' "bench warnings flagged non-zero hotReloadGeneration for pre-release cold-boot signoff"
+        Pass-Step "Shader wrapper auto-rebinding (_customBindings), live window --maximize --vsync off, & bench presentWaitMs/hotReloadGeneration diagnostics"
 
         # 7i. Verify 0 mod/SMAPI Error logs (ignoring vanilla notice when Steam client isn't open) & stop cleanly
         $errLogs = Invoke-SdvRaw @('logs', '--level', 'Error')

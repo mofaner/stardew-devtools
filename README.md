@@ -58,7 +58,7 @@ sdv-dev publish .\MyShaderMod --changelog "修复姜岛水面 UV；优化雨夜�
 - `Event` 剧本前置条件、第 3 段演员四元组站位、指令名与原版音效拼写；
 - 自定义 NPC 的 `Characters/schedules/*` 时间递增、动作名、落点阻挡，以及 `Characters/Dialogue/*` 控制符（`$q`/`$r`/`$p`）与肖像 PNG 帧数越界；
 - `.fx` 着色器 HLSL 语法、OpenGL `ps_3_0`/`vs_3_0` MojoShader 兼容性与漏编 `.mgfxo` 提醒；
-- C# `[HarmonyPatch]` 目标存在性、重载歧义、`Prefix`/`Postfix` 返回值与注入参数类型/`ref` 匹配、MonoGame/SMAPI 渲染坑（`Rendered*` 内重复 `SpriteBatch.Begin` 崩溃、每帧无缓存 `new Texture2D/RenderTarget2D` 显存泄漏、离屏 `SetRenderTarget` 未还原、非预乘 `new Color(r,g,b,a)` 泛白），以及分屏静态字段隐患。
+- C# `[HarmonyPatch]` 目标存在性、重载歧义、`Prefix`/`Postfix` 返回值与注入参数类型/`ref` 匹配、MonoGame/SMAPI 渲染坑（`Rendered*` 内重复 `SpriteBatch.Begin` 崩溃、每帧无缓存 `new Texture2D/RenderTarget2D` 显存泄漏、离屏 `SetRenderTarget` 未还原、非预乘 `new Color(r,g,b,a)` 泛白、渲染循环内无缓存高频调用 `doesTileHaveProperty`/`isTilePassable`/`GetMapProperty*`/`Content.Load`/`ItemRegistry.GetData*`），以及分屏静态字段隐患。
 
 ### 3. 离线地图与贴图预览（支持免解包直读原版 `.xnb`）
 不用启动游戏，也无需预先运行 `StardewXnbHack` 解包 `Content (unpacked)`，直接在命令行按需提取原版 `.xnb` 贴图/地图、切分校验精灵图、拼装 `.tmx` 地图，或把 Content Patcher 的 `EditMap` 补丁叠到原版地图上秒出局部预览图：
@@ -75,8 +75,8 @@ sdv-dev map-check assets/IslandBay.tmx --entry 10,2
 通过 `--isolated --test-world` 在独立 `--mods-path` 下秒进测试档（不碰个人存档；玩家已开可见窗口时 `restart` 默认同桌面原位刷新，不想弹窗口则加 `--background` 切为后台隐藏模式）：
 ```powershell
 sdv-dev start --isolated --no-console --hold --project .\MyShaderMod --test-world # 免黑框启动并维持宿主 Daemon 保活（加 --background 离屏隐藏且空闲超时自毁）
-sdv-dev window --background                                # 运行中免重启 10ms 秒切为离屏隐藏模式（--show 切回桌面）
-sdv-dev reload --project .\MyShaderMod                     # 零重启双层 C# + .fx 热更新（0.15s 原地改方法体保状态 / 0.3s 新增类或字段自动重挂载）
+sdv-dev window --mode windowed --maximize --vsync off      # 同帧切有边框工作区最大化 + 关窗口 VSync（防高刷屏 DWM 分频锁帧，--background 可切离屏隐藏）
+sdv-dev reload --project .\MyShaderMod                     # 零重启双层 C# + .fx 热更新（自动原地重绑 Shader 参数包装类，0.15s 保状态 / 0.3s 结构重挂载）
 sdv-dev reload-assets --project .\MyShaderMod              # 仅改 .fx 着色器或贴图时 0.2s 免重编 C# 热刷内存 Effect！
 sdv-dev env --weather storm --time 2000 --flash 0.95       # 秒切雨夜/雷暴并定格闪电瞬间（防每帧衰减；--weather sun 恢复晴天）
 sdv-dev world --zoom 0.80 --time 1800                      # 安全切换视野缩放（自动重建 Game1.screen 防右侧 UV 撕裂）
@@ -97,7 +97,7 @@ sdv-dev pad --press "LT+LeftStick,LB,DPadDown,A" # 手柄组合键与焦点跳�
 sdv-dev screenshot --mode screen --ui-overlay --out menu_debug.png
 sdv-dev schedule-check Abigail --key spring    # 实机跑原版寻路校验 NPC 全天日程是否可达
 sdv-dev harmony StardewValley.Object:performObjectDropInAction --il
-sdv-dev bench --ticks 300 --walk-dir right --zoom 1.05 # 进程内原生压测精确 FPS / 1% Low / drawMs / updateMs / GC 增量
+sdv-dev bench --ticks 300 --walk-dir right --zoom 1.05 # 原生压测 FPS / drawMs / updateMs / presentWaitMs + VSync/DWM 锁帧与热补丁脏态诊断
 sdv-dev profile --seconds 5 --top 10           # 采样 SMAPI 事件回调与 Harmony 补丁耗时热点
 sdv-dev logs --level Error
 sdv-dev stop
