@@ -200,6 +200,10 @@ namespace SdvDevBridge
         public int PostWarpSettleTicks { get; set; }
         public int CleanedEventCount { get; set; }
         public List<string> SkippedEventIds { get; } = new List<string>();
+        public bool IsFestivalDay { get; set; }
+        public bool BypassedFestival { get; set; }
+        public string? SavedFestivalLocation { get; set; }
+        public int? SavedWeatherIcon { get; set; }
         public TaskCompletionSource<JObject> Tcs { get; }
 
         public PendingWarpJob(int targetScreenId, string originLocation, Point originTile, string targetLocation, int x, int y, int facing, bool explicitCoords, bool skipEvents, TaskCompletionSource<JObject> tcs)
@@ -260,6 +264,12 @@ namespace SdvDevBridge
         private bool _hideConsoleOnly;
         private bool _launchNoFocus;
         private bool _godModeEnabled;
+        private float? _pinnedFlashAlpha;
+        private DateTime _lastBridgeActivityUtc = DateTime.UtcNow;
+        private int _idleTimeoutMinutes;
+        private bool _explicitIdleTimeoutConfigured;
+        private static volatile bool _suppressFestivalLoadDuringWarp;
+        private static bool _festivalHookPatched;
         private long _tickCounter;
 
         public static string ComputeUserToken()
@@ -378,6 +388,19 @@ namespace SdvDevBridge
             _hideConsoleOnly = Environment.GetEnvironmentVariable("SDV_DEV_HIDE_CONSOLE") == "1";
             _launchNoFocus = Environment.GetEnvironmentVariable("SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN") == "1";
             _pendingAutoLoadSave = Environment.GetEnvironmentVariable("SDV_DEV_AUTOLOAD_SAVE");
+            _lastBridgeActivityUtc = DateTime.UtcNow;
+
+            string? rawIdleEnv = Environment.GetEnvironmentVariable("SDV_DEV_IDLE_TIMEOUT_MIN");
+            if (!string.IsNullOrWhiteSpace(rawIdleEnv) && int.TryParse(rawIdleEnv, out int parsedIdle) && parsedIdle >= 0)
+            {
+                _idleTimeoutMinutes = parsedIdle;
+                _explicitIdleTimeoutConfigured = true;
+            }
+            else if (Environment.GetEnvironmentVariable("SDV_DEV_BACKGROUND") == "1")
+            {
+                _idleTimeoutMinutes = 25;
+            }
+
             if (!string.IsNullOrEmpty(_pendingAutoLoadSave))
                 _automationBackgroundMode = true;
 
@@ -395,6 +418,8 @@ namespace SdvDevBridge
 
             helper.Events.GameLoop.GameLaunched += OnGameLaunched;
             helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
+            helper.Events.Display.RenderingWorld += OnRenderingWorld;
+            helper.Events.Display.RenderedWorld += OnRenderedWorldPinFlash;
             helper.Events.Display.Rendered += OnDisplayRendered;
 
             _cts = new CancellationTokenSource();
@@ -503,9 +528,38 @@ namespace SdvDevBridge
                 TickActiveWarpJob();
             }
 
+            if (_activeBenchSession != null)
+            {
+                TickBenchSession();
+            }
+
             if (_activeProfileSession != null && Context.ScreenId == 0 && _activeProfileSession.WallClock.Elapsed.TotalSeconds >= _activeProfileSession.TargetSeconds)
             {
                 CompleteProfileSession();
+            }
+
+            // 隐藏后台窗口空闲超时自毁守望（防止异常中断后离屏隐藏的 StardewModdingAPI.exe 长期静默泄露内存与显存；绝不关闭非 SdvDevTest_ 的个人存档！）
+            if (Context.ScreenId == 0)
+            {
+                bool busyWithAsyncJob = _activeWaitJob != null || _pendingCheckpointRestore != null ||
+                                        _activeMultiFrameCapture != null || ActiveInputSimInstance != null ||
+                                        _activeDayAdvanceJob != null || _activeWarpJob != null ||
+                                        _activeProfileSession != null || _activeBenchSession != null;
+                if (busyWithAsyncJob)
+                {
+                    _lastBridgeActivityUtc = DateTime.UtcNow;
+                }
+                else if (_idleTimeoutMinutes > 0 && (_hiddenBackgroundWindow || _explicitIdleTimeoutConfigured) && (_tickCounter % 300 == 0))
+                {
+                    bool inPersonalSave = Context.IsWorldReady &&
+                                          !string.IsNullOrEmpty(Constants.SaveFolderName) &&
+                                          !Constants.SaveFolderName.StartsWith("SdvDevTest_", StringComparison.OrdinalIgnoreCase);
+                    if (!inPersonalSave && (DateTime.UtcNow - _lastBridgeActivityUtc).TotalMinutes >= _idleTimeoutMinutes)
+                    {
+                        Monitor.Log($"Hidden automation game session idle for {_idleTimeoutMinutes} min; auto-exiting cleanly.", LogLevel.Info);
+                        Game1.quit = true;
+                    }
+                }
             }
 
             if (Context.ScreenId != 0)
@@ -558,6 +612,25 @@ namespace SdvDevBridge
                         ["stack"] = ex.ToString()
                     });
                 }
+            }
+        }
+
+        private void OnRenderingWorld(object? sender, RenderingWorldEventArgs e)
+        {
+            if (_pinnedFlashAlpha.HasValue && _pinnedFlashAlpha.Value > 0f)
+            {
+                Game1.flashAlpha = _pinnedFlashAlpha.Value;
+            }
+        }
+
+        [EventPriority(EventPriority.High + 1000)]
+        private void OnRenderedWorldPinFlash(object? sender, RenderedWorldEventArgs e)
+        {
+            // 原版 `Game1.DrawWorld` 末尾在触发 `RenderedWorld` 之前执行了 `flashAlpha -= 0.1f`；
+            // 在高优先级 `RenderedWorld` 开头立即补回精确设定值，确保挂载在 `RenderedWorld` 上的自定义光影 Shader 读到无衰减的 `flashAlpha`！
+            if (_pinnedFlashAlpha.HasValue && _pinnedFlashAlpha.Value > 0f)
+            {
+                Game1.flashAlpha = _pinnedFlashAlpha.Value;
             }
         }
 
@@ -745,6 +818,7 @@ namespace SdvDevBridge
                     string? line = await reader.ReadLineAsync().ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(line))
                     {
+                        _lastBridgeActivityUtc = DateTime.UtcNow;
                         var req = JObject.Parse(line);
                         var pending = new PendingPipeCommand(req);
                         _mainThreadQueue.Enqueue(pending);
@@ -865,7 +939,10 @@ namespace SdvDevBridge
                 case "event_play":
                     return HandleEventPlay(req);
                 case "world_control":
+                case "env":
                     return HandleWorldControl(req, tcs);
+                case "bench":
+                    return StartBenchSession(req, tcs);
                 case "mp_control":
                     return HandleMultiplayerControl(req);
                 case "interact":
@@ -947,6 +1024,7 @@ namespace SdvDevBridge
                 ["isolatedMods"] = isIsolated,
                 ["backgroundMode"] = _hiddenBackgroundWindow,
                 ["hideConsole"] = _hideConsoleOnly,
+                ["idleTimeoutMinutes"] = _idleTimeoutMinutes > 0 && (_hiddenBackgroundWindow || _explicitIdleTimeoutConfigured) ? _idleTimeoutMinutes : (int?)null,
                 ["windowVisible"] = winInfo.Value<bool?>("windowVisible") ?? !_hiddenBackgroundWindow,
                 ["consoleVisible"] = winInfo.Value<bool?>("consoleVisible") ?? (!_hiddenBackgroundWindow && !_hideConsoleOnly),
                 ["windowBounds"] = winInfo["windowBounds"],
@@ -1453,6 +1531,12 @@ namespace SdvDevBridge
             bool explicitCoords = rx.HasValue && ry.HasValue;
             bool skipEvents = req.Value<bool?>("skipEvents") ?? explicitCoords;
 
+            bool isDedicatedTestSave = !string.IsNullOrEmpty(Constants.SaveFolderName) &&
+                Constants.SaveFolderName.StartsWith("SdvDevTest_", StringComparison.OrdinalIgnoreCase);
+            bool isFestivalDay = Utility.isFestivalDay(Game1.dayOfMonth, Game1.season) ||
+                (Game1.weatherIcon == 1 && !string.IsNullOrEmpty(Game1.whereIsTodaysFest));
+            bool bypassFestival = req.Value<bool?>("bypassFestival") ?? (skipEvents || isDedicatedTestSave);
+
             int tx, ty;
             if (explicitCoords)
             {
@@ -1477,7 +1561,41 @@ namespace SdvDevBridge
 
             // 彻底清理前序残留的卡死锁（如被打空血医院黑屏 `killScreen`、门垫半途 `_isWarping`、`pauseTime`、`messagePause`、`globalFade`）
             ClearResidualLocksBeforeWarp();
-            Game1.warpFarmer(loc.NameOrUniqueName, tx, ty, facing);
+
+            // 【节庆封路与节庆地图劫持绕过机制 (`--bypass-festival` / 测试沙盒默认生效)】：
+            // 春 13 蛋蛋节等节日当天，原版有两重拦截：
+            //   1) `Game1.warpFarmer` 在开场前 (`timeOfDay < 900`) 检查 `weatherIcon == 1 && whereIsTodaysFest == loc` 直接弹 `"今天的节庆还在布置"` 拒绝切图；
+            //   2) 开场时段 (`900..1400`) `GameLocation.checkForEvents -> Event.tryToLoadFestival` 会直接载入节庆活动覆盖地图并锁死玩家。
+            // 临时保存并清空 `whereIsTodaysFest` + 抑制 `tryToLoadFestival` 直至切图落地后再无损还原，既能正常进 `Town` 摆火把测阴影，又不污染存档节庆状态！
+            string? savedFestLoc = null;
+            int? savedWeatherIcon = null;
+            bool didBypassFestival = false;
+            if (bypassFestival && isFestivalDay)
+            {
+                EnsureFestivalBypassHookPatched();
+                savedFestLoc = Game1.whereIsTodaysFest;
+                savedWeatherIcon = Game1.weatherIcon;
+                _suppressFestivalLoadDuringWarp = true;
+                Game1.whereIsTodaysFest = null;
+                if (Game1.weatherIcon == 1)
+                    Game1.weatherIcon = 2;
+                didBypassFestival = true;
+            }
+
+            try
+            {
+                Game1.warpFarmer(loc.NameOrUniqueName, tx, ty, facing);
+            }
+            catch
+            {
+                if (didBypassFestival)
+                {
+                    _suppressFestivalLoadDuringWarp = false;
+                    Game1.whereIsTodaysFest = savedFestLoc;
+                    if (savedWeatherIcon.HasValue) Game1.weatherIcon = savedWeatherIcon.Value;
+                }
+                throw;
+            }
 
             // 注意：`ScreenFade.UpdateFade` 要求 `fadeToBlackAlpha > 1.1f`（严格大于 1.1）且 `fadeIn == true`、`!messagePause`、`pauseTime == 0f` 才会执行切图回调！
             if (Game1.isWarping || Game1.locationRequest != null)
@@ -1485,7 +1603,13 @@ namespace SdvDevBridge
                 FastForwardWarpFade();
                 if (tcs != null && _activeWarpJob == null)
                 {
-                    var job = new PendingWarpJob(Context.ScreenId, originLoc, originTile, loc.NameOrUniqueName, tx, ty, facing, explicitCoords, skipEvents, tcs);
+                    var job = new PendingWarpJob(Context.ScreenId, originLoc, originTile, loc.NameOrUniqueName, tx, ty, facing, explicitCoords, skipEvents, tcs)
+                    {
+                        IsFestivalDay = isFestivalDay,
+                        BypassedFestival = didBypassFestival,
+                        SavedFestivalLocation = savedFestLoc,
+                        SavedWeatherIcon = savedWeatherIcon
+                    };
                     if (preSkippedIds.Count > 0)
                     {
                         job.CleanedEventCount += preSkippedIds.Count;
@@ -1496,7 +1620,47 @@ namespace SdvDevBridge
                 }
             }
 
-            return BuildVerifiedWarpResult(originLoc, originTile, loc.NameOrUniqueName, tx, ty, facing, preSkippedIds);
+            if (didBypassFestival)
+            {
+                _suppressFestivalLoadDuringWarp = false;
+                Game1.whereIsTodaysFest = savedFestLoc;
+                if (savedWeatherIcon.HasValue) Game1.weatherIcon = savedWeatherIcon.Value;
+            }
+
+            return BuildVerifiedWarpResult(originLoc, originTile, loc.NameOrUniqueName, tx, ty, facing, preSkippedIds, isFestivalDay, didBypassFestival);
+        }
+
+        private static void EnsureFestivalBypassHookPatched()
+        {
+            if (_festivalHookPatched)
+                return;
+            _festivalHookPatched = true;
+            try
+            {
+                var hm = new Harmony("SdvDevBridge.FestivalBypass");
+                MethodInfo? target = typeof(Event).GetMethod(
+                    "tryToLoadFestival",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                    null,
+                    new[] { typeof(string), typeof(Event).MakeByRefType() },
+                    null);
+                if (target != null)
+                {
+                    hm.Patch(target, prefix: new HarmonyMethod(typeof(ModEntry), nameof(TryLoadFestivalPrefix)));
+                }
+            }
+            catch { }
+        }
+
+        private static bool TryLoadFestivalPrefix(ref Event? ev, ref bool __result)
+        {
+            if (_suppressFestivalLoadDuringWarp)
+            {
+                ev = null;
+                __result = false;
+                return false;
+            }
+            return true;
         }
 
         internal static void ClearResidualLocksBeforeWarp()
@@ -1562,7 +1726,9 @@ namespace SdvDevBridge
             int requestedX,
             int requestedY,
             int requestedFacing,
-            List<string> skippedIds)
+            List<string> skippedIds,
+            bool isFestivalDay = false,
+            bool bypassedFestival = false)
         {
             string actualLoc = Game1.currentLocation?.NameOrUniqueName ?? string.Empty;
             int actualX = Game1.player?.TilePoint.X ?? requestedX;
@@ -1587,9 +1753,13 @@ namespace SdvDevBridge
                 ["targetY"] = actualY,
                 ["facing"] = actualFacing,
                 ["redirected"] = redirected,
+                ["isFestivalDay"] = isFestivalDay,
                 ["eventActive"] = eventActive,
                 ["eventId"] = finalEvt?.id
             };
+
+            if (bypassedFestival)
+                res["bypassedFestival"] = true;
 
             if (stayedAtOrigin)
             {
@@ -1658,6 +1828,14 @@ namespace SdvDevBridge
 
             _activeWarpJob = null;
 
+            if (wj.BypassedFestival)
+            {
+                _suppressFestivalLoadDuringWarp = false;
+                Game1.whereIsTodaysFest = wj.SavedFestivalLocation;
+                if (wj.SavedWeatherIcon.HasValue)
+                    Game1.weatherIcon = wj.SavedWeatherIcon.Value;
+            }
+
             if (wj.SkipEvents && Game1.player != null)
             {
                 GameLocation? expectedLoc = FindLocationFlexible(wj.TargetLocation);
@@ -1697,7 +1875,9 @@ namespace SdvDevBridge
                 wj.TargetX,
                 wj.TargetY,
                 wj.Facing,
-                wj.SkippedEventIds));
+                wj.SkippedEventIds,
+                wj.IsFestivalDay,
+                wj.BypassedFestival));
         }
 
         private static void AbortCurrentEventForWarp(GameLocation? dstLoc, int targetX, int targetY, int facing, List<string> recordedIds)
@@ -3804,10 +3984,75 @@ namespace SdvDevBridge
                     var lw = Game1.netWorldState.Value.GetWeatherForLocation(targetCtx);
                     lw.WeatherForTomorrow = wId;
                     lw.InitializeDayWeather();
+                    // 【关键引擎细节】：原版 `LocationWeather.InitializeDayWeather()` 只赋 `Weather = WeatherForTomorrow`，
+                    // 并把 `IsRaining`/`IsLightning`/`IsSnowing`/`IsDebrisWeather`/`IsGreenRain` 全部清为 `false`！
+                    // 必须参照 `LocationWeather.UpdateDailyWeather` 同步置位对应的 NetBool，否则 `Game1.ApplyWeatherForNewDay()` 与 `IsRainingHere()` 全为 false、一滴雨都不会下！
+                    switch (wId)
+                    {
+                        case "Rain":
+                            lw.IsRaining = true;
+                            break;
+                        case "Storm":
+                            lw.IsRaining = true;
+                            lw.IsLightning = true;
+                            break;
+                        case "GreenRain":
+                            lw.IsGreenRain = true; // setter 内部自动同时置 IsRaining = true
+                            break;
+                        case "Wind":
+                            lw.IsDebrisWeather = true;
+                            break;
+                        case "Snow":
+                            lw.IsSnowing = true;
+                            break;
+                    }
                 }
                 Game1.ApplyWeatherForNewDay();
                 Game1.updateWeatherIcon();
+                try { Game1.updateRaindropPosition(); } catch { }
+
+                // 切回晴天且未显式传 flash 时，自动清除残留的雷电闪烁定格
+                if (wId == "Sun" && (req["flash"] == null || req["flash"]!.Type == JTokenType.Null))
+                {
+                    _pinnedFlashAlpha = null;
+                    Game1.flashAlpha = 0f;
+                }
                 applied.Add($"weather={wId}");
+            }
+
+            // 2.5 Lightning Flash (`--flash <0..1>` | `--flash off`) — 定格雷暴闪电瞬间（由 RenderingWorld/RenderedWorld 每帧维持防 0.1f/frame 衰减）
+            JToken? flashTok = req["flash"];
+            if (flashTok != null && flashTok.Type != JTokenType.Null)
+            {
+                string rawFlash = flashTok.ToString().Trim();
+                if (rawFlash.Equals("off", StringComparison.OrdinalIgnoreCase) ||
+                    rawFlash.Equals("reset", StringComparison.OrdinalIgnoreCase) ||
+                    rawFlash.Equals("none", StringComparison.OrdinalIgnoreCase))
+                {
+                    _pinnedFlashAlpha = null;
+                    Game1.flashAlpha = 0f;
+                    applied.Add("flash=0");
+                }
+                else if (float.TryParse(rawFlash, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedFlash))
+                {
+                    if (parsedFlash <= 0.001f)
+                    {
+                        _pinnedFlashAlpha = null;
+                        Game1.flashAlpha = 0f;
+                        applied.Add("flash=0");
+                    }
+                    else
+                    {
+                        float clampedFlash = Math.Clamp(parsedFlash, 0f, 1.5f);
+                        _pinnedFlashAlpha = clampedFlash;
+                        Game1.flashAlpha = clampedFlash;
+                        applied.Add($"flash={clampedFlash:0.##}");
+                    }
+                }
+                else
+                {
+                    return new JObject { ["ok"] = false, ["error"] = $"Invalid `--flash` value `{rawFlash}` (expected `0..1`, e.g. `0.95`, or `off`)." };
+                }
             }
 
             // 3. Time of day
@@ -3919,12 +4164,23 @@ namespace SdvDevBridge
                 return null; // Completed asynchronously across UpdateTicked frames!
             }
 
+            string curCtxId = Game1.currentLocation?.GetLocationContextId() ?? "Default";
             return new JObject
             {
                 ["ok"] = true,
                 ["date"] = $"Year {Game1.year} {Game1.currentSeason} {Game1.dayOfMonth}",
+                ["season"] = Game1.currentSeason,
+                ["day"] = Game1.dayOfMonth,
                 ["timeOfDay"] = Game1.timeOfDay,
-                ["weather"] = Game1.netWorldState?.Value?.GetWeatherForLocation("Default")?.Weather,
+                ["weather"] = Game1.netWorldState?.Value?.GetWeatherForLocation(curCtxId)?.Weather
+                              ?? Game1.netWorldState?.Value?.GetWeatherForLocation("Default")?.Weather,
+                ["isRaining"] = Game1.isRaining,
+                ["isLightning"] = Game1.isLightning,
+                ["isSnowing"] = Game1.isSnowing,
+                ["isDebrisWeather"] = Game1.isDebrisWeather,
+                ["isGreenRain"] = Game1.isGreenRain,
+                ["flashAlpha"] = Math.Round(_pinnedFlashAlpha ?? Game1.flashAlpha, 3),
+                ["pinnedFlash"] = _pinnedFlashAlpha.HasValue ? Math.Round(_pinnedFlashAlpha.Value, 3) : (double?)null,
                 ["zoom"] = Math.Round(Game1.options.zoomLevel, 3),
                 ["viewport"] = $"{Game1.viewport.Width}x{Game1.viewport.Height}",
                 ["screenBuffer"] = Game1.game1?.screen != null ? $"{Game1.game1.screen.Width}x{Game1.game1.screen.Height}" : null,

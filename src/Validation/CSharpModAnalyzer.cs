@@ -392,13 +392,38 @@ namespace SdvKb.Validation
             return list;
         }
 
+        private static readonly HashSet<string> MultiplayerLifecycleEvents = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "DayStarted", "DayEnding", "Saving"
+        };
+
+        private static readonly HashSet<string> SharedWorldCollectionNames = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "objects", "terrainFeatures", "largeTerrainFeatures", "buildings", "characters",
+            "resourceClumps", "furniture", "animals", "netObjects"
+        };
+
+        private static readonly HashSet<string> MutatingCollectionMethods = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Add", "Remove", "Clear", "TryAdd", "RemoveWhere", "AddRange", "Insert", "RemoveAt"
+        };
+
+        /// <summary>
+        /// 基于 Roslyn AST 精确检查 `DayStarted` / `DayEnding` / `Saving` 生命周期回调是否在未判断 `Context.IsMainPlayer` 的前提下修改了共享世界状态。
+        ///
+        /// 【当初为什么要从全文字符串匹配改为回调级 AST 分析】：
+        /// 旧版只要同一个 `.cs` 文件里同时出现 `GameLoop.DayStarted` 和 `Game1.locations`（比如渲染逻辑只读扫描光源、而 `OnDayStarted` 仅清理本地 `PerScreen` 缓存），
+        /// 就会误报联机世界状态篡改警告，逼着开发者删掉合法的本地缓存清理钩子。改为只扫描生命周期回调方法体（含 1~2 跳本工程私有辅助方法）的真实写入操作后即可彻底消除误报。
+        /// </summary>
         private static void AnalyzeCSharpSourcesForMultiplayer(string modDir, string[] csFiles, List<ValidationIssue> issues)
         {
             if (csFiles.Length == 0)
                 return;
 
-            bool mentionsIsMainPlayer = false;
-            var dayHookMutators = new List<string>();
+            string root = Path.GetFullPath(modDir);
+            var handlerNames = new HashSet<string>(StringComparer.Ordinal);
+            var methodsByName = new Dictionary<string, List<(string RelPath, Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax Node)>>(StringComparer.Ordinal);
+            var inlineLambdas = new List<(string RelPath, Microsoft.CodeAnalysis.SyntaxNode Node)>();
 
             foreach (var file in csFiles)
             {
@@ -406,26 +431,171 @@ namespace SdvKb.Validation
                 try { text = File.ReadAllText(file); }
                 catch { continue; }
 
-                if (text.Contains("Context.IsMainPlayer") || text.Contains("IsMainPlayer"))
-                    mentionsIsMainPlayer = true;
+                string rel = file.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                    ? file.Substring(root.Length).TrimStart('\\', '/').Replace('\\', '/')
+                    : Path.GetFileName(file);
 
-                if ((text.Contains("GameLoop.DayStarted") || text.Contains("GameLoop.Saving") || text.Contains("GameLoop.DayEnding")) &&
-                    (text.Contains("Game1.locations") || text.Contains(".terrainFeatures") || text.Contains(".objects.Add") || text.Contains("Game1.MasterPlayer")))
+                var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(text, path: rel);
+                var cu = (Microsoft.CodeAnalysis.CSharp.Syntax.CompilationUnitSyntax)tree.GetRoot();
+
+                foreach (var assign in cu.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.AssignmentExpressionSyntax>())
                 {
-                    string rel = file.Substring(modDir.Length).TrimStart('\\', '/').Replace('\\', '/');
-                    dayHookMutators.Add(rel);
+                    if (assign.RawKind != (int)Microsoft.CodeAnalysis.CSharp.SyntaxKind.AddAssignmentExpression)
+                        continue;
+
+                    string? evtName = ExtractTrailingIdentifier(assign.Left);
+                    if (evtName == null || !MultiplayerLifecycleEvents.Contains(evtName))
+                        continue;
+
+                    if (assign.Right is Microsoft.CodeAnalysis.CSharp.Syntax.LambdaExpressionSyntax lambda)
+                    {
+                        inlineLambdas.Add((rel, lambda));
+                    }
+                    else
+                    {
+                        string? targetHandler = ExtractTrailingIdentifier(assign.Right);
+                        if (!string.IsNullOrEmpty(targetHandler))
+                            handlerNames.Add(targetHandler!);
+                    }
+                }
+
+                foreach (var m in cu.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>())
+                {
+                    if (m.Body == null && m.ExpressionBody == null)
+                        continue;
+                    string mName = m.Identifier.ValueText;
+                    if (!methodsByName.TryGetValue(mName, out var list))
+                    {
+                        list = new List<(string, Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax)>();
+                        methodsByName[mName] = list;
+                    }
+                    list.Add((rel, m));
                 }
             }
 
-            if (!mentionsIsMainPlayer && dayHookMutators.Count > 0)
+            // 1. 检查内联 Lambda 处理器
+            foreach (var (rel, lambdaNode) in inlineLambdas)
             {
-                issues.Add(new ValidationIssue
+                if (!ScopeChecksMainPlayer(lambdaNode) && ScopeMutatesSharedWorldState(lambdaNode, methodsByName, depth: 0))
                 {
-                    Severity = "WARN",
-                    File = dayHookMutators[0],
-                    Message = "Multiplayer check: Lifecycle handler mutates shared world/location state without checking `Context.IsMainPlayer` (farmhands may duplicate world changes or desync)."
-                });
+                    issues.Add(new ValidationIssue
+                    {
+                        Severity = "WARN",
+                        File = rel,
+                        Message = "Multiplayer check: Lifecycle handler mutates shared world/location state without checking `Context.IsMainPlayer` (farmhands may duplicate world changes or desync)."
+                    });
+                    return;
+                }
             }
+
+            // 2. 检查具名事件回调方法（及其最多 2 跳跨 partial 文件辅助函数）
+            foreach (var hName in handlerNames)
+            {
+                if (!methodsByName.TryGetValue(hName, out var decls))
+                    continue;
+
+                foreach (var (rel, mNode) in decls)
+                {
+                    if (ScopeChecksMainPlayer(mNode))
+                        continue;
+
+                    if (ScopeMutatesSharedWorldState(mNode, methodsByName, depth: 0))
+                    {
+                        issues.Add(new ValidationIssue
+                        {
+                            Severity = "WARN",
+                            File = rel,
+                            Message = "Multiplayer check: Lifecycle handler mutates shared world/location state without checking `Context.IsMainPlayer` (farmhands may duplicate world changes or desync)."
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        private static string? ExtractTrailingIdentifier(Microsoft.CodeAnalysis.CSharp.Syntax.ExpressionSyntax expr)
+        {
+            return expr switch
+            {
+                Microsoft.CodeAnalysis.CSharp.Syntax.IdentifierNameSyntax id => id.Identifier.ValueText,
+                Microsoft.CodeAnalysis.CSharp.Syntax.MemberAccessExpressionSyntax ma => ma.Name.Identifier.ValueText,
+                _ => null
+            };
+        }
+
+        private static bool ScopeChecksMainPlayer(Microsoft.CodeAnalysis.SyntaxNode node)
+        {
+            string s = node.ToString();
+            return s.Contains("IsMainPlayer", StringComparison.Ordinal) ||
+                   s.Contains("IsMasterGame", StringComparison.Ordinal);
+        }
+
+        private static bool ScopeMutatesSharedWorldState(
+            Microsoft.CodeAnalysis.SyntaxNode scope,
+            Dictionary<string, List<(string RelPath, Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax Node)>> methodsByName,
+            int depth)
+        {
+            // 检查共享集合增删改调用（如 `loc.objects.Add(...)`、`farm.terrainFeatures.Remove(...)`、`Game1.locations.Add(...)`）
+            foreach (var inv in scope.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax>())
+            {
+                if (inv.Expression is Microsoft.CodeAnalysis.CSharp.Syntax.MemberAccessExpressionSyntax ma)
+                {
+                    string methodName = ma.Name.Identifier.ValueText;
+                    if (MutatingCollectionMethods.Contains(methodName))
+                    {
+                        string? targetProp = ExtractTrailingIdentifier(ma.Expression);
+                        string targetRaw = ma.Expression.ToString().Replace(" ", "");
+                        if ((targetProp != null && SharedWorldCollectionNames.Contains(targetProp)) ||
+                            targetRaw.EndsWith("Game1.locations", StringComparison.Ordinal) ||
+                            targetRaw.Contains("MasterPlayer.", StringComparison.Ordinal) ||
+                            targetRaw.Contains("player.team.", StringComparison.Ordinal))
+                        {
+                            return true;
+                        }
+                    }
+
+                    // 显式刷怪/建房/改世界状态调用
+                    if (methodName == "buildStructure" || methodName == "destroyStructure" || methodName == "dropObject")
+                        return true;
+                }
+
+                // 向下追踪最多 2 跳本工程私有/内部辅助函数（若辅助函数内有 IsMainPlayer 守卫则不误报）
+                if (depth < 2)
+                {
+                    string? callee = ExtractTrailingIdentifier(inv.Expression);
+                    if (!string.IsNullOrEmpty(callee) && methodsByName.TryGetValue(callee!, out var targets))
+                    {
+                        foreach (var (_, targetMethod) in targets)
+                        {
+                            if (targetMethod == scope || ScopeChecksMainPlayer(targetMethod))
+                                continue;
+                            if (ScopeMutatesSharedWorldState(targetMethod, methodsByName, depth + 1))
+                                return true;
+                        }
+                    }
+                }
+            }
+
+            // 检查共享字典索引赋值或 MasterPlayer / team 共享字段直接赋值（如 `loc.objects[tile] = obj;`、`Game1.MasterPlayer.money = ...`）
+            foreach (var assign in scope.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.AssignmentExpressionSyntax>())
+            {
+                string lhs = assign.Left.ToString().Replace(" ", "");
+                if (assign.Left is Microsoft.CodeAnalysis.CSharp.Syntax.ElementAccessExpressionSyntax elem)
+                {
+                    string? colName = ExtractTrailingIdentifier(elem.Expression);
+                    if (colName != null && SharedWorldCollectionNames.Contains(colName))
+                        return true;
+                }
+
+                if (lhs.Contains("Game1.MasterPlayer.", StringComparison.Ordinal) ||
+                    lhs.Contains("Game1.player.team.", StringComparison.Ordinal) ||
+                    lhs.Contains("Game1.netWorldState.", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public static List<ValidationIssue> VerifyHarmonyPatchesInDll(string modDllPath, string gamePath, string? displayFile = null)

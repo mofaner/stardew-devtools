@@ -144,7 +144,7 @@ namespace SdvDevBridge
 
         private static void GameIsActivePostfix(ref bool __result)
         {
-            if (ActiveInputSimInstance != null)
+            if (ActiveInputSimInstance != null || _activeBenchSession != null)
                 __result = true;
         }
 
@@ -204,13 +204,14 @@ namespace SdvDevBridge
             if (initialAimTile.HasValue)
                 sim.ActiveAimWorldTile = initialAimTile.Value;
 
-            bool hasGamepadButtons = false;
+            bool preferGamepad = req.Value<bool?>("preferGamepad") == true;
+            bool hasGamepadButtons = preferGamepad;
 
-            // 1. 解析 `--hold "W+LeftShift"`（长按持续 N ticks，测走动碰撞或农具蓄力）
+            // 1. 解析 `--hold "W+LeftShift"` 或 `--hold "LT+LeftStick"`（长按持续 N ticks，测走动碰撞、农具蓄力或手柄连发滑块）
             string? holdRaw = req.Value<string>("hold");
             if (!string.IsNullOrWhiteSpace(holdRaw))
             {
-                if (!TryParseButtonCombo(holdRaw!, out var holdBtns, out string? parseErr))
+                if (!TryParseButtonCombo(holdRaw!, preferGamepad, out var holdBtns, out string? parseErr))
                     return new JObject { ["ok"] = false, ["error"] = parseErr };
 
                 if (holdBtns.Any(IsGamepadSButton))
@@ -229,7 +230,7 @@ namespace SdvDevBridge
                 scrollDelta = 0;
             }
 
-            // 2. 解析按键/手柄序列 `--sequence`（支持逗号分隔如 `DPadDown,DPadRight,ControllerA` 或带帧长 `W:20,D:15`）
+            // 2. 解析按键/手柄序列 `--sequence`（支持逗号分隔如 `LT+LeftStick,LB,DPadDown,A` 或带帧长 `DPadRight:15`）
             if (req["sequence"] is JArray seqArr && seqArr.Count > 0)
             {
                 bool firstSeq = sim.Steps.Count == 0;
@@ -247,7 +248,7 @@ namespace SdvDevBridge
                         itemStr = itemStr.Substring(0, colon);
                     }
 
-                    if (!TryParseButtonCombo(itemStr, out var seqBtns, out string? seqErr))
+                    if (!TryParseButtonCombo(itemStr, preferGamepad, out var seqBtns, out string? seqErr))
                         return new JObject { ["ok"] = false, ["error"] = seqErr };
 
                     if (seqBtns.Any(IsGamepadSButton))
@@ -414,9 +415,12 @@ namespace SdvDevBridge
 
             sim.CumulativeScrollWheel += stepWheel;
 
-            // 隔离真实物理键鼠输入，写入干净的虚拟 MouseState
+            // 隔离真实物理键鼠输入，写入干净的虚拟 MouseState 与真实的虚拟 GamePadState（使直接轮询 GetGamePadState().Triggers/Buttons 的模组同样生效！）
             _fCurrentKeyboardState?.SetValue(inputInst, default(KeyboardState));
-            _fCurrentGamepadState?.SetValue(inputInst, default(GamePadState));
+            GamePadState virtualPad = (sim.TouchedGamepadMode || desiredDown.Any(IsGamepadSButton))
+                ? BuildVirtualGamePadState(desiredDown)
+                : default(GamePadState);
+            _fCurrentGamepadState?.SetValue(inputInst, virtualPad);
             _fLastKeyStateTick?.SetValue(inputInst, -1);
 
             ButtonState leftState = desiredDown.Contains(SButton.MouseLeft) ? ButtonState.Pressed : ButtonState.Released;
@@ -769,25 +773,85 @@ namespace SdvDevBridge
             return null;
         }
 
-        private static bool TryParseButtonCombo(string rawCombo, out List<SButton> buttons, out string? error)
+        private static GamePadState BuildVirtualGamePadState(HashSet<SButton> desiredDown)
+        {
+            float lx = 0f, ly = 0f, rx = 0f, ry = 0f;
+            if (desiredDown.Contains(SButton.LeftThumbstickLeft)) lx -= 1f;
+            if (desiredDown.Contains(SButton.LeftThumbstickRight)) lx += 1f;
+            if (desiredDown.Contains(SButton.LeftThumbstickUp)) ly += 1f;
+            if (desiredDown.Contains(SButton.LeftThumbstickDown)) ly -= 1f;
+            if (desiredDown.Contains(SButton.RightThumbstickLeft)) rx -= 1f;
+            if (desiredDown.Contains(SButton.RightThumbstickRight)) rx += 1f;
+            if (desiredDown.Contains(SButton.RightThumbstickUp)) ry += 1f;
+            if (desiredDown.Contains(SButton.RightThumbstickDown)) ry -= 1f;
+
+            var sticks = new GamePadThumbSticks(new Vector2(lx, ly), new Vector2(rx, ry));
+            var triggers = new GamePadTriggers(
+                desiredDown.Contains(SButton.LeftTrigger) ? 1f : 0f,
+                desiredDown.Contains(SButton.RightTrigger) ? 1f : 0f);
+
+            Buttons btnFlags = 0;
+            if (desiredDown.Contains(SButton.ControllerA)) btnFlags |= Buttons.A;
+            if (desiredDown.Contains(SButton.ControllerB)) btnFlags |= Buttons.B;
+            if (desiredDown.Contains(SButton.ControllerX)) btnFlags |= Buttons.X;
+            if (desiredDown.Contains(SButton.ControllerY)) btnFlags |= Buttons.Y;
+            if (desiredDown.Contains(SButton.LeftShoulder)) btnFlags |= Buttons.LeftShoulder;
+            if (desiredDown.Contains(SButton.RightShoulder)) btnFlags |= Buttons.RightShoulder;
+            if (desiredDown.Contains(SButton.LeftTrigger)) btnFlags |= Buttons.LeftTrigger;
+            if (desiredDown.Contains(SButton.RightTrigger)) btnFlags |= Buttons.RightTrigger;
+            if (desiredDown.Contains(SButton.LeftStick)) btnFlags |= Buttons.LeftStick;
+            if (desiredDown.Contains(SButton.RightStick)) btnFlags |= Buttons.RightStick;
+            if (desiredDown.Contains(SButton.ControllerStart)) btnFlags |= Buttons.Start;
+            if (desiredDown.Contains(SButton.ControllerBack)) btnFlags |= Buttons.Back;
+            if (desiredDown.Contains(SButton.DPadUp)) btnFlags |= Buttons.DPadUp;
+            if (desiredDown.Contains(SButton.DPadDown)) btnFlags |= Buttons.DPadDown;
+            if (desiredDown.Contains(SButton.DPadLeft)) btnFlags |= Buttons.DPadLeft;
+            if (desiredDown.Contains(SButton.DPadRight)) btnFlags |= Buttons.DPadRight;
+
+            var padButtons = new GamePadButtons(btnFlags);
+            var dPad = new GamePadDPad(
+                desiredDown.Contains(SButton.DPadUp) ? ButtonState.Pressed : ButtonState.Released,
+                desiredDown.Contains(SButton.DPadDown) ? ButtonState.Pressed : ButtonState.Released,
+                desiredDown.Contains(SButton.DPadLeft) ? ButtonState.Pressed : ButtonState.Released,
+                desiredDown.Contains(SButton.DPadRight) ? ButtonState.Pressed : ButtonState.Released);
+
+            return new GamePadState(sticks, triggers, padButtons, dPad);
+        }
+
+        private static bool TryParseButtonCombo(string rawCombo, bool preferGamepad, out List<SButton> buttons, out string? error)
         {
             buttons = new List<SButton>();
             error = null;
             var parts = rawCombo.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+
+            // 若组合键中显式包含 LT/LB/L3/DPad 等手柄键（例如 `input --press LT+A`），同组内的 A/B/X/Y 自动按手柄键解析
+            bool comboHasControllerToken = preferGamepad;
+            if (!comboHasControllerToken && parts.Length > 1)
+            {
+                foreach (var rp in parts)
+                {
+                    if (TryParseSingleSButton(rp.Trim(), preferGamepadAbxy: false, out SButton probe) && IsGamepadSButton(probe))
+                    {
+                        comboHasControllerToken = true;
+                        break;
+                    }
+                }
+            }
+
             foreach (var rawPart in parts)
             {
                 string p = rawPart.Trim();
                 if (string.IsNullOrEmpty(p))
                     continue;
 
-                if (TryParseSingleSButton(p, out SButton btn))
+                if (TryParseSingleSButton(p, comboHasControllerToken, out SButton btn))
                 {
                     if (!buttons.Contains(btn))
                         buttons.Add(btn);
                 }
                 else
                 {
-                    error = $"Unrecognized button `{p}` (examples: `W`, `A`, `S`, `D`, `C`, `X`, `E`, `Escape`, `LeftShift`, `MouseLeft`, `MouseRight`, `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`, `ControllerA`, `ControllerB`, `LeftShoulder`, `RightShoulder`).";
+                    error = $"Unrecognized button `{p}` (examples: `LT`, `RT`, `LB`, `RB`, `L3`/`LeftStick`, `R3`/`RightStick`, `DPadUp`, `DPadDown`, `ControllerA` (`A` in `pad`), `W`, `A`, `S`, `D`, `MouseLeft`).";
                     return false;
                 }
             }
@@ -800,12 +864,21 @@ namespace SdvDevBridge
             return true;
         }
 
-        private static bool TryParseSingleSButton(string token, out SButton button)
+        private static bool TryParseSingleSButton(string token, bool preferGamepadAbxy, out SButton button)
         {
-            if (Enum.TryParse(token, ignoreCase: true, out button))
-                return true;
+            string lower = token.ToLowerInvariant();
+            if (preferGamepadAbxy)
+            {
+                switch (lower)
+                {
+                    case "a": button = SButton.ControllerA; return true;
+                    case "b": button = SButton.ControllerB; return true;
+                    case "x": button = SButton.ControllerX; return true;
+                    case "y": button = SButton.ControllerY; return true;
+                }
+            }
 
-            switch (token.ToLowerInvariant())
+            switch (lower)
             {
                 case "shift": button = SButton.LeftShift; return true;
                 case "ctrl":
@@ -827,21 +900,61 @@ namespace SdvDevBridge
                 case "left": button = SButton.DPadLeft; return true;
                 case "right": button = SButton.DPadRight; return true;
                 case "pad_a":
-                case "btn_a": button = SButton.ControllerA; return true;
+                case "btn_a":
+                case "pada": button = SButton.ControllerA; return true;
                 case "pad_b":
-                case "btn_b": button = SButton.ControllerB; return true;
+                case "btn_b":
+                case "padb": button = SButton.ControllerB; return true;
                 case "pad_x":
-                case "btn_x": button = SButton.ControllerX; return true;
+                case "btn_x":
+                case "padx": button = SButton.ControllerX; return true;
                 case "pad_y":
-                case "btn_y": button = SButton.ControllerY; return true;
-                case "lb": button = SButton.LeftShoulder; return true;
-                case "rb": button = SButton.RightShoulder; return true;
-                case "lt": button = SButton.LeftTrigger; return true;
-                case "rt": button = SButton.RightTrigger; return true;
-                default:
-                    button = SButton.None;
-                    return false;
+                case "btn_y":
+                case "pady": button = SButton.ControllerY; return true;
+                case "lb":
+                case "l1":
+                case "leftbumper": button = SButton.LeftShoulder; return true;
+                case "rb":
+                case "r1":
+                case "rightbumper": button = SButton.RightShoulder; return true;
+                case "lt":
+                case "l2": button = SButton.LeftTrigger; return true;
+                case "rt":
+                case "r2": button = SButton.RightTrigger; return true;
+                case "l3":
+                case "ls":
+                case "leftstick": button = SButton.LeftStick; return true;
+                case "r3":
+                case "rs":
+                case "rightstick": button = SButton.RightStick; return true;
+                case "start":
+                case "menu": button = SButton.ControllerStart; return true;
+                case "back":
+                case "select":
+                case "view": button = SButton.ControllerBack; return true;
+                case "lstickup":
+                case "lsup": button = SButton.LeftThumbstickUp; return true;
+                case "lstickdown":
+                case "lsdown": button = SButton.LeftThumbstickDown; return true;
+                case "lstickleft":
+                case "lsleft": button = SButton.LeftThumbstickLeft; return true;
+                case "lstickright":
+                case "lsright": button = SButton.LeftThumbstickRight; return true;
+                case "rstickup":
+                case "rsup": button = SButton.RightThumbstickUp; return true;
+                case "rstickdown":
+                case "rsdown": button = SButton.RightThumbstickDown; return true;
+                case "rstickleft":
+                case "rsleft": button = SButton.RightThumbstickLeft; return true;
+                case "rstickright":
+                case "rsright": button = SButton.RightThumbstickRight; return true;
             }
+
+            if (Enum.TryParse(token, ignoreCase: true, out button))
+                return true;
+
+            button = SButton.None;
+            return false;
         }
 
         private static bool IsGamepadSButton(SButton b) => b.TryGetController(out _);

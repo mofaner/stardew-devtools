@@ -14,15 +14,18 @@ namespace SdvKb.Daemon
 {
     public static class WorkerDaemonServer
     {
-        // 升级为 SDVD2 协议：每次请求携带磁盘上 `sdv-dev-worker.exe` 的修改时间+体积指纹 (`SelfWorkerStamp`)。
-        // 【当初为什么要加这个指纹校验】：
-        // 重新运行 `build.ps1` 或覆盖更新安装包后，若后台仍驻留着 10 分钟内未超时的旧版 `--daemon`，
-        // 客户端直接连上去会读到旧版帮助文本与旧逻辑。加入二进制指纹对账后，一旦发现磁盘上的 worker 已更新，
-        // 旧守护进程立即返回 `StaleDaemonExitCode` 并主动自退，客户端无感拉起新进程接管。
-        private const string ProtocolMagic = "SDVD3";
+        // 升级为 SDVD4 协议：
+        // 1) 每次请求携带磁盘上 `sdv-dev-worker.exe` 的修改时间+体积指纹 (`SelfWorkerStamp`)，重编后自动淘汰旧守护进程；
+        // 2) 新增 `FrameAccepted` 即时握手确认帧 + `BusyFallbackExitCode` 无阻塞忙时旁路回退：
+        //    - 正常空闲时，守护进程在 1.8s 内抢到 `ExecLock` 立即回发 `FrameAccepted`，客户端确认连接健康后等待结果；
+        //    - 若前序长命令（如 150s 的 `restart` 或锁文件操作）正占用 `ExecLock`，新进来的 `check`/`build`/`api` 等请求在 1.8s 内
+        //      立即收到 `BusyFallbackExitCode` 并无感回退至客户端本地直跑，彻底根除“守护进程偶发堵死 90 秒被迫敲 `daemon-stop`”的顽疾！
+        private const string ProtocolMagic = "SDVD4";
         private const int StaleDaemonExitCode = -32099;
+        private const int BusyFallbackExitCode = -32098;
         private const byte FrameFinalResult = 0;
         private const byte FrameProgressStderr = 1;
+        private const byte FrameAccepted = 2;
         private static readonly long SelfWorkerStamp = ComputeSelfBinaryStamp();
         private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(10);
 
@@ -36,6 +39,7 @@ namespace SdvKb.Daemon
         private static volatile bool _prewarmCompleted;
 
         public static bool IsRunningInDaemon { get; private set; }
+        public static bool IsAutoSpawnedEphemeral { get; private set; }
 
         private static KbDatabase? _warmDb;
         private static string _warmDbPath = string.Empty;
@@ -59,7 +63,14 @@ namespace SdvKb.Daemon
             return $"sdv-dev-daemon-{ComputeUserToken()}";
         }
 
-        public static int RunDaemon()
+        public static string GetDaemonPidFilePath()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "sdv-dev");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, $"{GetDaemonPipeName()}.pid");
+        }
+
+        public static int RunDaemon(bool autoSpawned = false, bool writeKillablePidFile = true)
         {
             using var mutex = new Mutex(initiallyOwned: true, $"Local\\{GetDaemonPipeName()}-mutex", out bool createdNew);
             if (!createdNew)
@@ -68,6 +79,17 @@ namespace SdvKb.Daemon
             }
 
             IsRunningInDaemon = true;
+            IsAutoSpawnedEphemeral = autoSpawned;
+            string pidFile = GetDaemonPidFilePath();
+            if (writeKillablePidFile)
+            {
+                try { File.WriteAllText(pidFile, Process.GetCurrentProcess().Id.ToString()); } catch { }
+            }
+            else
+            {
+                // 当守护管道内嵌运行在 `start --hold` 宿主保活进程中时，不写 killable pid 文件，防止外部 `StopDaemonAndWait` 误杀保活宿主关闭 Job Object！
+                try { if (File.Exists(pidFile)) File.Delete(pidFile); } catch { }
+            }
             using var cts = new CancellationTokenSource();
             _lastActivityUtc = DateTime.UtcNow;
 
@@ -292,16 +314,64 @@ namespace SdvKb.Daemon
                             catch { }
                         }
 
-                        (int code, string stdout, string stderr) = ExecuteCommandIsolated(cwd, args, StreamProgress);
-                        _lastActivityUtc = DateTime.UtcNow;
+                        // 非阻塞忙时回退机制：
+                        // 1) 对生命周期命令 (`start`/`restart`/`stop`)，先立即回发 `FrameAccepted` 告知客户端连接健康，再排队等待生命周期锁；
+                        // 2) 对其余全部命令（如 `check`/`build`/`api`/`screenshot` 等），最多只等 `ExecLock` 1.8 秒；
+                        //    若守护进程正忙于长耗时操作，立即回发 `BusyFallbackExitCode`，由客户端自动转为本地进程内直跑（0 秒卡顿、无需 `daemon-stop`）！
+                        string subCmd = args.Length > 0 ? args[0].ToLowerInvariant() : string.Empty;
+                        bool isLifecycleCmd = subCmd == "start" || subCmd == "restart" || subCmd == "stop";
+                        bool lockTaken = false;
 
-                        lock (pipeWriteSync)
+                        try
                         {
-                            bw.Write(FrameFinalResult);
-                            bw.Write(code);
-                            bw.Write(stdout);
-                            bw.Write(stderr);
-                            bw.Flush();
+                            if (isLifecycleCmd)
+                            {
+                                lock (pipeWriteSync)
+                                {
+                                    bw.Write(FrameAccepted);
+                                    bw.Flush();
+                                }
+                                Monitor.Enter(ExecLock, ref lockTaken);
+                            }
+                            else
+                            {
+                                Monitor.TryEnter(ExecLock, millisecondsTimeout: 1800, ref lockTaken);
+                                if (!lockTaken)
+                                {
+                                    lock (pipeWriteSync)
+                                    {
+                                        bw.Write(FrameFinalResult);
+                                        bw.Write(BusyFallbackExitCode);
+                                        bw.Write(string.Empty);
+                                        bw.Write(string.Empty);
+                                        bw.Flush();
+                                    }
+                                    continue;
+                                }
+
+                                lock (pipeWriteSync)
+                                {
+                                    bw.Write(FrameAccepted);
+                                    bw.Flush();
+                                }
+                            }
+
+                            (int code, string stdout, string stderr) = ExecuteCommandUnderLock(cwd, args, StreamProgress);
+                            _lastActivityUtc = DateTime.UtcNow;
+
+                            lock (pipeWriteSync)
+                            {
+                                bw.Write(FrameFinalResult);
+                                bw.Write(code);
+                                bw.Write(stdout);
+                                bw.Write(stderr);
+                                bw.Flush();
+                            }
+                        }
+                        finally
+                        {
+                            if (lockTaken)
+                                Monitor.Exit(ExecLock);
                         }
                     }
                     finally
@@ -402,52 +472,49 @@ namespace SdvKb.Daemon
             return false;
         }
 
-        private static (int ExitCode, string Stdout, string Stderr) ExecuteCommandIsolated(string cwd, string[] args, Action<string>? progressSink = null)
+        private static (int ExitCode, string Stdout, string Stderr) ExecuteCommandUnderLock(string cwd, string[] args, Action<string>? progressSink = null)
         {
-            lock (ExecLock)
+            _servedCount++;
+            TextWriter origOut = Console.Out;
+            TextWriter origErr = Console.Error;
+            string origCwd = Environment.CurrentDirectory;
+            ActiveProgressSink.Value = progressSink;
+
+            using var swOut = new StringWriter();
+            using var swErr = new StringWriter();
+
+            try
             {
-                _servedCount++;
-                TextWriter origOut = Console.Out;
-                TextWriter origErr = Console.Error;
-                string origCwd = Environment.CurrentDirectory;
-                ActiveProgressSink.Value = progressSink;
+                if (!string.IsNullOrWhiteSpace(cwd) && Directory.Exists(cwd))
+                    Environment.CurrentDirectory = cwd;
 
-                using var swOut = new StringWriter();
-                using var swErr = new StringWriter();
+                Console.SetOut(swOut);
+                Console.SetError(swErr);
 
+                var cfg = KbConfig.Load();
+                KbDatabase? db = EnsureWarmDb(cfg.DbPath);
+
+                int code;
                 try
                 {
-                    if (!string.IsNullOrWhiteSpace(cwd) && Directory.Exists(cwd))
-                        Environment.CurrentDirectory = cwd;
-
-                    Console.SetOut(swOut);
-                    Console.SetError(swErr);
-
-                    var cfg = KbConfig.Load();
-                    KbDatabase? db = EnsureWarmDb(cfg.DbPath);
-
-                    int code;
-                    try
-                    {
-                        code = CliApp.Run(args, db);
-                    }
-                    catch (Exception ex)
-                    {
-                        swErr.WriteLine($"[ERROR] {ex.Message}");
-                        code = 1;
-                    }
-
-                    swOut.Flush();
-                    swErr.Flush();
-                    return (code, swOut.ToString(), swErr.ToString());
+                    code = CliApp.Run(args, db);
                 }
-                finally
+                catch (Exception ex)
                 {
-                    ActiveProgressSink.Value = null;
-                    Console.SetOut(origOut);
-                    Console.SetError(origErr);
-                    try { Environment.CurrentDirectory = origCwd; } catch { }
+                    swErr.WriteLine($"[ERROR] {ex.Message}");
+                    code = 1;
                 }
+
+                swOut.Flush();
+                swErr.Flush();
+                return (code, swOut.ToString(), swErr.ToString());
+            }
+            finally
+            {
+                ActiveProgressSink.Value = null;
+                Console.SetOut(origOut);
+                Console.SetError(origErr);
+                try { Environment.CurrentDirectory = origCwd; } catch { }
             }
         }
 
@@ -485,6 +552,14 @@ namespace SdvKb.Daemon
 
         private static void CleanupResources()
         {
+            try
+            {
+                string pidFile = GetDaemonPidFilePath();
+                if (File.Exists(pidFile))
+                    File.Delete(pidFile);
+            }
+            catch { }
+
             lock (ExecLock)
             {
                 try { _warmDb?.Dispose(); } catch { }

@@ -38,8 +38,11 @@ function Assert-Contains([string]$haystack, [string]$needle, [string]$msg) {
 }
 
 function Invoke-SdvRaw([string[]]$cliArgs) {
-    $out = & $sdvExe @cliArgs 2>&1 | Out-String
-    return @{ Code = $LASTEXITCODE; Text = $out.Trim() }
+    $records = & $sdvExe @cliArgs 2>&1
+    $code = $LASTEXITCODE
+    $allText = ($records | Out-String).Trim()
+    $stdoutOnly = (($records | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) | Out-String).Trim()
+    return @{ Code = $code; Text = $allText; Stdout = $stdoutOnly }
 }
 
 try {
@@ -811,6 +814,103 @@ public sealed class MockNexusV3TestServer : IDisposable
     Pass-Step "Nexus Mods Upload API v3 (sdv-dev publish) ASCII pack, auto file_id chain, S3 multipart, archive & changelog"
 
     # ------------------------------------------------------------------
+    # 6f. v1.6.0 Regression Checks: partial-class SetRenderTarget, DayStarted PerScreen IsMainPlayer, & CLI Fuzzy Option Hints
+    # ------------------------------------------------------------------
+    $fpContainer = Join-Path $workRoot "FalsePositiveChecks"
+    $null = Invoke-SdvRaw @('new', 'csharp', '--name', 'CleanPartialShaderMod', '--author', 'Tester', '--out', $fpContainer)
+    $cleanPartialDir = Join-Path $fpContainer "CleanPartialShaderMod"
+
+    $partMainCs = @'
+using System.Linq;
+using Microsoft.Xna.Framework.Graphics;
+using StardewModdingAPI;
+using StardewModdingAPI.Events;
+using StardewModdingAPI.Utilities;
+using StardewValley;
+
+namespace CleanPartialShaderMod
+{
+    public partial class ModEntry : Mod
+    {
+        private readonly PerScreen<RenderTarget2D?> _screenRt = new PerScreen<RenderTarget2D?>();
+
+        public override void Entry(IModHelper helper)
+        {
+            helper.Events.GameLoop.DayStarted += OnDayStarted;
+            helper.Events.Display.RenderedWorld += OnRenderedWorld;
+        }
+
+        private void OnDayStarted(object? sender, DayStartedEventArgs e)
+        {
+            // Local PerScreen cache cleanup ONLY — must NOT trigger IsMainPlayer warning even though ScanLightsReadOnly reads Game1.locations!
+            _screenRt.Value = null;
+        }
+
+        private int ScanLightsReadOnly()
+        {
+            int count = 0;
+            foreach (var loc in Game1.locations)
+                count += loc.terrainFeatures.Length + loc.objects.Length;
+            return count;
+        }
+
+        private void OnRenderedWorld(object? sender, RenderedWorldEventArgs e)
+        {
+            if (ScanLightsReadOnly() < 0) return;
+            var gd = Game1.graphics.GraphicsDevice;
+            var prevTargets = gd.GetRenderTargets();
+            try
+            {
+                RenderBloomPass(gd);
+            }
+            finally
+            {
+                gd.SetRenderTargets(prevTargets);
+            }
+        }
+    }
+}
+'@
+    $partSubCs = @'
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using StardewValley;
+
+namespace CleanPartialShaderMod
+{
+    public partial class ModEntry
+    {
+        private void RenderBloomPass(GraphicsDevice gd)
+        {
+            if (_screenRt.Value == null || _screenRt.Value.Width != 256)
+                _screenRt.Value = new RenderTarget2D(gd, 256, 256);
+            gd.SetRenderTarget(_screenRt.Value);
+            gd.Clear(Color.Black);
+        }
+    }
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $cleanPartialDir "ModEntry.cs"), $partMainCs, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $cleanPartialDir "ModEntry.Bloom.cs"), $partSubCs, [System.Text.UTF8Encoding]::new($false))
+
+    $null = Invoke-SdvRaw @('build', $cleanPartialDir)
+    $chkCleanPartial = Invoke-SdvRaw @('check', $cleanPartialDir, '--json')
+    Assert-True ($chkCleanPartial.Code -eq 0) "CleanPartialShaderMod check succeeded: $($chkCleanPartial.Text)"
+    $cleanIssues = @($chkCleanPartial.Text | ConvertFrom-Json)
+    Assert-True ($cleanIssues.Count -eq 0) "Zero false-positive warnings for partial-class SetRenderTarget + DayStarted PerScreen cleanup (got: $($chkCleanPartial.Text))"
+
+    # Verify CLI semantic & fuzzy unknown-option hints (`--only` and `--bypass-festivl`)
+    $badOptOnly = Invoke-SdvRaw @('start', '--only', 'mofaner.LuminaValley')
+    Assert-True ($badOptOnly.Code -ne 0) "Unknown option --only exited non-zero"
+    Assert-Contains $badOptOnly.Text "Did you mean" "--only error includes Did you mean suggestion"
+    Assert-Contains $badOptOnly.Text "--project" "--only error suggests --project / --extra-mods"
+
+    $badOptTypo = Invoke-SdvRaw @('warp', 'Town', '--bypass-festivl')
+    Assert-True ($badOptTypo.Code -ne 0) "Typo --bypass-festivl exited non-zero"
+    Assert-Contains $badOptTypo.Text "--bypass-festival" "Fuzzy Levenshtein suggested --bypass-festival"
+    Pass-Step "v1.6.0 partial-class SetRenderTarget & DayStarted PerScreen false-positive fixes + fuzzy CLI option hints"
+
+    # ------------------------------------------------------------------
     # 7. Live End-to-End SMAPI Integration Suite (-IncludeLive)
     # ------------------------------------------------------------------
     if ($IncludeLive) {
@@ -1150,6 +1250,7 @@ namespace LiveProbeMod
         # 2) `warp Town 45 71` (explicit x,y) aborts Willy's active cutscene AND auto-skips Lewis's Community Center cutscene 611439,
         #    landing cleanly at Town (45, 71) with `eventActive == false` and `isPlayerFree == true`!
         $null = Invoke-SdvRaw @('world', '--weather', 'sun', '--time', '1000')
+        $null = Invoke-SdvRaw @('eval', '-c', 'Player.mailReceived.Add("spring_2_1"); return true;')
         $wBeachEvt = Invoke-SdvRaw @('warp', 'Beach') | Select-Object -ExpandProperty Text | ConvertFrom-Json
         Assert-True ($wBeachEvt.eventActive -eq $true -and -not [string]::IsNullOrWhiteSpace($wBeachEvt.eventId)) "Warp without coords reported triggered Beach cutscene ($($wBeachEvt.eventId))"
         $wTownClean = Invoke-SdvRaw @('warp', 'Town', '45', '71') | Select-Object -ExpandProperty Text | ConvertFrom-Json
@@ -1243,14 +1344,14 @@ namespace LiveProbeMod
         Pass-Step "Safe world/screenshot --zoom, 0.2s .fx reload-assets hot-swap, & lock-tolerant build --deploy while game is open"
 
         # 7h. Lock-free `self_restart` verification while `LiveProbeMod.dll` & `SdvDevBridge.dll` are actively loaded by SMAPI!
-        $beforeRestartPid = ($startRes.Text | ConvertFrom-Json).pid
+        $beforeRestartPid = ($startRes.Stdout | ConvertFrom-Json).pid
         $modEntryPath = Join-Path $liveModDir "ModEntry.cs"
         $updatedLiveCs = (Get-Content -LiteralPath $modEntryPath -Raw).Replace("public static int ChosenWellOption = -1;", "public static int ChosenWellOption = -1;`n        public static int SelfRestartGen = 2;")
         [System.IO.File]::WriteAllText($modEntryPath, $updatedLiveCs, [System.Text.UTF8Encoding]::new($false))
 
         $srRes = Invoke-SdvRaw @('restart', '--isolated', '--same-desktop', '--no-console', '--no-focus', '--project', $liveModDir, '--test-world')
         Assert-True ($srRes.Code -eq 0) "Lock-free self_restart with --no-console succeeded while DLL was loaded: $($srRes.Text)"
-        $srJsonObj = $srRes.Text | ConvertFrom-Json
+        $srJsonObj = $srRes.Stdout | ConvertFrom-Json
         $afterRestartPid = $srJsonObj.pid
         Assert-True ($afterRestartPid -ne $beforeRestartPid) "self_restart spawned new SMAPI PID ($beforeRestartPid -> $afterRestartPid)"
         Assert-True ($srJsonObj.hideConsole -eq $true -and $srJsonObj.consoleVisible -eq $false -and $srJsonObj.windowVisible -eq $true) "--no-console hid SMAPI black console while keeping SDL2 game window visible"
@@ -1268,6 +1369,39 @@ namespace LiveProbeMod
         Assert-True ($winShowObj.backgroundMode -eq $false -and $winShowObj.windowVisible -eq $true -and $winShowObj.consoleVisible -eq $false) "window --show --no-console restored visible SDL2 window without console"
         $null = Invoke-SdvRaw @('window', '--background')
         Pass-Step "Lock-free self_restart (--no-console) & instant runtime window --background/--show toggle ($beforeRestartPid -> $afterRestartPid)"
+
+        # 7h2. v1.6.0 Live Verification: Spring 13 festival setup warp bypass, `env --weather storm --flash 0.92`, `bench`, & `pad --press LT+LeftStick`!
+        $festEnv = Invoke-SdvRaw @('env', '--season', 'spring', '--day', '13', '--time', '800', '--weather', 'sun')
+        Assert-True ($festEnv.Code -eq 0) "env set Spring 13 8:00 AM (Egg Festival setup): $($festEnv.Text)"
+        $null = Invoke-SdvRaw @('warp', 'Farm', '64', '15')
+        $wFestTown = Invoke-SdvRaw @('warp', 'Town', '28', '67') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($wFestTown.ok -eq $true -and $wFestTown.location -eq 'Town' -and $wFestTown.targetX -eq 28 -and $wFestTown.targetY -eq 67 -and $wFestTown.isFestivalDay -eq $true -and $wFestTown.bypassedFestival -eq $true) "warp Town 28 67 on Spring 13 8:00 AM bypassed festival setup roadblock cleanly!"
+
+        $stormEnv = Invoke-SdvRaw @('env', '--weather', 'storm', '--time', '2000', '--flash', '0.92') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($stormEnv.ok -eq $true -and $stormEnv.isRaining -eq $true -and $stormEnv.isLightning -eq $true -and [Math]::Abs([double]$stormEnv.flashAlpha - 0.92) -lt 0.02) "env --weather storm --flash 0.92 pinned lightning flash"
+        $null = Invoke-SdvRaw @('wait', '--ticks', '8')
+        $flashAfterTicks = Invoke-SdvRaw @('eval', '-c', 'Game1.flashAlpha') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([double]$flashAfterTicks.result -gt 0.8) "Pinned flashAlpha survived 8 render ticks without decaying to 0 (got $($flashAfterTicks.result))"
+        $sunEnv = Invoke-SdvRaw @('env', '--season', 'spring', '--day', '10', '--time', '1200', '--weather', 'sun') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([double]$sunEnv.flashAlpha -le 0.01) "Switching back to sun cleared pinned flashAlpha"
+
+        # Test `sdv-dev pad --press "LT+LeftStick,DPadDown,A"` with real GamePadState + SButton combo!
+        $null = Invoke-SdvRaw @('eval', '-c', 'Game1.dialogueUp = false; LiveProbeMod.ModEntry.OpenCustomNavMenu(); return true;')
+        $padCombo = Invoke-SdvRaw @('pad', '--press', 'LT+LeftStick,DPadDown,A', '--interval-ticks', '3') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($padCombo.ok -eq $true) "sdv-dev pad --press LT+LeftStick,DPadDown,A succeeded"
+        $transJoined = ($padCombo.transitions -join ',')
+        Assert-Contains $transJoined 'LeftTrigger:Down' "pad injected LeftTrigger"
+        Assert-Contains $transJoined 'LeftStick:Down' "pad injected LeftStick (L3)"
+        Assert-Contains $transJoined 'ControllerA:Down' "pad mapped bare 'A' to ControllerA"
+        $null = Invoke-SdvRaw @('ui-click', '--close')
+
+        # Test native `sdv-dev bench --ticks 40 --walk-dir right --zoom 1.05` and verify zoom restoration!
+        $null = Invoke-SdvRaw @('warp', 'Farm', '58', '16')
+        $benchRes = Invoke-SdvRaw @('bench', '--ticks', '40', '--walk-dir', 'right', '--zoom', '1.05') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ($benchRes.ok -eq $true -and [int]$benchRes.ticks -ge 40 -and [double]$benchRes.avgFps -gt 5 -and [double]$benchRes.drawMs -ge 0 -and [double]$benchRes.updateMs -ge 0 -and [Math]::Abs([double]$benchRes.zoom - 1.05) -lt 0.02 -and -not [string]::IsNullOrWhiteSpace($benchRes.screenSize)) "sdv-dev bench measured avgFps=$($benchRes.avgFps), drawMs=$($benchRes.drawMs), updateMs=$($benchRes.updateMs), screenSize=$($benchRes.screenSize)"
+        $zoomAfterBench = Invoke-SdvRaw @('eval', '-c', 'Math.Round(Game1.options.zoomLevel, 2)') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([Math]::Abs([double]$zoomAfterBench.result - 1.0) -lt 0.02) "bench restored zoomLevel back to 1.0 after completion (got $($zoomAfterBench.result))"
+        Pass-Step "v1.6.0 festival warp bypass, env storm/flash pinning, pad LT+LeftStick combo, & native bench (FPS=$($benchRes.avgFps), drawMs=$($benchRes.drawMs))"
 
         # 7i. Verify 0 mod/SMAPI Error logs (ignoring vanilla notice when Steam client isn't open) & stop cleanly
         $errLogs = Invoke-SdvRaw @('logs', '--level', 'Error')

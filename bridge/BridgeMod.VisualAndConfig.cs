@@ -2012,6 +2012,8 @@ namespace SdvDevBridge
 
             if (_hiddenBackgroundWindow)
             {
+                if (!_explicitIdleTimeoutConfigured && _idleTimeoutMinutes <= 0)
+                    _idleTimeoutMinutes = 25;
                 ApplyBackgroundWindowModeIfRequested();
                 return;
             }

@@ -6,7 +6,7 @@ description: 开发、调试或测试星露谷物语 (Stardew Valley 1.6) 模组
 # stardew-devtools 规范
 
 1. **以 `--help` 为唯一用法源**：本技能不重复介绍子命令与参数；调用前或不确定选项时，直接运行 `sdv-dev --help` 或 `sdv-dev help <命令>`，禁止盲猜参数。
-2. **跨轮热驻守护**：同步命令（`IsDaemon: false`）结束时宿主作业组会回收派生的子进程；需跨轮高频调用或保持游戏会话存活时，先以 `IsDaemon: true` 启动一次 `sdv-dev --daemon`。
+2. **跨轮游戏保活（防宿主作业组连坐回收）**：同步命令（`IsDaemon: false`）退出时宿主 Job Object 会回收子进程；需跨轮保持游戏存活时，直接以 `IsDaemon: true` 执行 `sdv-dev start ... --hold`（或先以 `IsDaemon: true` 启动 `sdv-dev --daemon`），禁止在测试中途调用 `daemon-stop`。
 3. **开发纪律与安全红线**：
    - **先查后写**：原版/SMAPI/MonoGame/xTile 接口、1.6 数据字段、音效与前置 API 一律先检索或反编译核实，不凭记忆硬写。
    - **先检后跑**：进档或热刷前先通过静态体检，实机验收后核查错误日志。

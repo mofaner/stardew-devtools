@@ -289,6 +289,8 @@ namespace SdvKb.Live
             return list;
         }
 
+        public const int DefaultBackgroundIdleTimeoutMinutes = 25;
+
         public static string StartGameAndWait(
             string gamePath,
             string? saveFolder,
@@ -301,7 +303,9 @@ namespace SdvKb.Live
             bool resetTestWorld = false,
             bool background = false,
             bool noFocus = false,
-            bool hideConsole = false)
+            bool hideConsole = false,
+            bool hold = false,
+            int? idleTimeoutMinutes = null)
         {
             // Check if project has sdv-project.json requesting isolated mode by default
             if (!isolated && string.IsNullOrWhiteSpace(customModsPath) && !string.IsNullOrWhiteSpace(projectDir) && Directory.Exists(projectDir))
@@ -404,7 +408,8 @@ namespace SdvKb.Live
                     autoLoadEnv = "__NEW_TEST_SAVE__";
 
                 SetLifecycleState(ActiveLifecycleState ?? "starting", "Waiting for SMAPI & Content Patcher startup");
-                bool brokeAway = SpawnDetachedSmapiProcess(smapiExe, gamePath, targetModsRoot, autoLoadEnv, background, noFocus, hideConsole);
+                int effectiveIdleMin = idleTimeoutMinutes ?? (background ? DefaultBackgroundIdleTimeoutMinutes : 0);
+                bool brokeAway = SpawnDetachedSmapiProcess(smapiExe, gamePath, targetModsRoot, autoLoadEnv, background, noFocus, hideConsole, effectiveIdleMin);
 
                 string statusJson = WaitUntilNewBridgeSessionReady(
                     saveFolder,
@@ -413,7 +418,7 @@ namespace SdvKb.Live
                     timeoutSeconds,
                     previousPidToIgnore: null);
 
-                return AttachEphemeralJobWarningIfNeeded(statusJson, brokeAway);
+                return AttachEphemeralJobWarningIfNeeded(statusJson, brokeAway, hold, effectiveIdleMin);
             }
             finally
             {
@@ -421,19 +426,52 @@ namespace SdvKb.Live
             }
         }
 
-        private static string AttachEphemeralJobWarningIfNeeded(string statusJson, bool brokeAway)
+        public static void PrintAndHoldIfRequested(string readyJson, bool hold)
         {
-            if (brokeAway || Daemon.WorkerDaemonServer.IsRunningInDaemon || !IsCurrentProcessInsideJobObject())
-                return statusJson;
+            Console.WriteLine(readyJson);
+            Console.Out.Flush();
+            Console.Error.Flush();
+
+            if (!hold)
+                return;
+
+            // 游戏已就绪并刷出 JSON 后，在当前持久 `--hold` 进程后台顺手承载热驻守护管道（零启动期 CPU 竞争，且不写 killable pid 防止误杀）
+            _ = System.Threading.Tasks.Task.Run(() => Daemon.WorkerDaemonServer.RunDaemon(autoSpawned: false, writeKillablePidFile: false));
+
+            // `--hold` 保活守望循环（配合 AI 宿主原生 `IsDaemon: true` 后台任务模式）：
+            // 就绪 JSON 已经刷出到 stdout 供调用方读取，当前进程持续存活以维持宿主的 Job Object 不关闭，
+            // 直到 `sdv-dev stop` 关闭游戏或隐藏窗口触发空闲超时自毁后干净退出。
+            while (true)
+            {
+                Thread.Sleep(1000);
+                if (FindRunningSmapiProcess() == null)
+                    break;
+            }
+        }
+
+        private static string AttachEphemeralJobWarningIfNeeded(string statusJson, bool brokeAway, bool held, int effectiveIdleMin)
+        {
+            bool inPersistentDaemon = Daemon.WorkerDaemonServer.IsRunningInDaemon && !Daemon.WorkerDaemonServer.IsAutoSpawnedEphemeral;
+            bool trappedInKillJob = !brokeAway && !held && !inPersistentDaemon && IsCurrentProcessInKillOnCloseJob();
 
             try
             {
                 var node = System.Text.Json.Nodes.JsonNode.Parse(statusJson) as System.Text.Json.Nodes.JsonObject;
                 if (node != null)
                 {
-                    node["jobWarning"] =
-                        "Launched inside a non-breakaway host Job Object without `--daemon`. " +
-                        "If the host terminates child processes when this synchronous command exits, start `sdv-dev --daemon` with `IsDaemon: true` first!";
+                    if (held)
+                        node["held"] = true;
+                    if (effectiveIdleMin > 0)
+                        node["idleTimeoutMinutes"] = effectiveIdleMin;
+                    node["jobBreakaway"] = brokeAway;
+                    if (trappedInKillJob)
+                    {
+                        node["inKillOnCloseJob"] = true;
+                        node["jobWarning"] =
+                            "Launched inside a host KILL_ON_JOB_CLOSE sandbox (CREATE_BREAKAWAY_FROM_JOB denied) without `--hold` or persistent `--daemon`. " +
+                            "When this synchronous command exits, Windows may terminate SMAPI! " +
+                            "Launch with `sdv-dev start ... --hold` using host `IsDaemon: true` (or start `sdv-dev --daemon` with `IsDaemon: true` first).";
+                    }
                     return node.ToJsonString(IndentedJson());
                 }
             }
@@ -532,7 +570,9 @@ namespace SdvKb.Live
             bool? backgroundOverride = null,
             bool sameDesktopExplicit = false,
             bool noFocus = true,
-            bool? hideConsoleOverride = null)
+            bool? hideConsoleOverride = null,
+            bool hold = false,
+            int? idleTimeoutMinutes = null)
         {
             SetLifecycleState("restarting", "Compiling & validating mod before restart");
             try
@@ -735,7 +775,9 @@ namespace SdvKb.Live
                     resetTestWorld: resetTestWorld,
                     background: effectiveBackground,
                     noFocus: noFocus,
-                    hideConsole: hideConsoleOverride ?? false);
+                    hideConsole: hideConsoleOverride ?? false,
+                    hold: hold,
+                    idleTimeoutMinutes: idleTimeoutMinutes);
             }
             finally
             {
@@ -960,15 +1002,83 @@ namespace SdvKb.Live
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool IsProcessInJob(IntPtr processHandle, IntPtr jobHandle, out bool result);
 
-        private static bool IsCurrentProcessInsideJobObject()
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(
+            IntPtr hJob,
+            int jobObjectInfoClass,
+            IntPtr lpJobObjectInfo,
+            uint cbJobObjectInfoLength,
+            out uint lpReturnLength);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
         {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        private static bool IsCurrentProcessInKillOnCloseJob()
+        {
+            const int JobObjectExtendedLimitInformation = 9;
+            const uint JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800;
+            const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
             try
             {
-                if (IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out bool inJob))
-                    return inJob;
+                if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out bool inJob) || !inJob)
+                    return false;
+
+                int size = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+                IntPtr ptr = Marshal.AllocHGlobal(size);
+                try
+                {
+                    if (QueryInformationJobObject(IntPtr.Zero, JobObjectExtendedLimitInformation, ptr, (uint)size, out _))
+                    {
+                        var info = Marshal.PtrToStructure<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(ptr);
+                        uint flags = info.BasicLimitInformation.LimitFlags;
+                        return (flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0 &&
+                               (flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) == 0;
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(ptr);
+                }
+                return true;
             }
-            catch { }
-            return false;
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool SpawnDetachedSmapiProcess(
@@ -978,7 +1088,8 @@ namespace SdvKb.Live
             string? autoLoadSaveValue,
             bool background = false,
             bool noFocus = false,
-            bool hideConsole = false)
+            bool hideConsole = false,
+            int idleTimeoutMinutes = 0)
         {
             const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
             const uint CREATE_NEW_CONSOLE = 0x00000010;
@@ -1060,6 +1171,11 @@ namespace SdvKb.Live
                 envDict["SDV_DEV_AUTOLOAD_SAVE"] = autoLoadSaveValue!;
             else
                 envDict.Remove("SDV_DEV_AUTOLOAD_SAVE");
+
+            if (idleTimeoutMinutes > 0)
+                envDict["SDV_DEV_IDLE_TIMEOUT_MIN"] = idleTimeoutMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            else
+                envDict.Remove("SDV_DEV_IDLE_TIMEOUT_MIN");
 
             var envBlockSb = new StringBuilder();
             foreach (var kv in envDict)

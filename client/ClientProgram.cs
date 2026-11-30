@@ -16,10 +16,12 @@ namespace SdvDevClient
     /// </summary>
     internal static class ClientProgram
     {
-        private const string ProtocolMagic = "SDVD3";
+        private const string ProtocolMagic = "SDVD4";
         private const int StaleDaemonExitCode = -32099;
+        private const int BusyFallbackExitCode = -32098;
         private const byte FrameFinalResult = 0;
         private const byte FrameProgressStderr = 1;
+        private const byte FrameAccepted = 2;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetConsoleOutputCP(uint wCodePageID);
@@ -78,8 +80,8 @@ namespace SdvDevClient
             {
                 string statusWorker = ResolveWorkerExePath();
                 long expectedStamp = GetWorkerBinaryStamp(statusWorker);
-                if (TrySendToDaemon("PING", Environment.CurrentDirectory, Array.Empty<string>(), expectedStamp, connectTimeoutMs: 250, out int code, out string so, out string se) &&
-                    code != StaleDaemonExitCode)
+                if (TrySendToDaemon("PING", Environment.CurrentDirectory, Array.Empty<string>(), expectedStamp, connectTimeoutMs: 250, handshakeTimeoutMs: 1200, out int code, out string so, out string se) &&
+                    code != StaleDaemonExitCode && code != BusyFallbackExitCode)
                 {
                     if (!string.IsNullOrEmpty(so)) Console.Out.Write(so);
                     if (!string.IsNullOrEmpty(se)) Console.Error.Write(se);
@@ -128,13 +130,26 @@ namespace SdvDevClient
                 return RunWorkerDirect(workerExe, args);
             }
 
+            // `start --hold` / `restart --hold` 专为宿主原生 `IsDaemon: true` 后台任务设计：
+            // 直接在前台进程内运行 worker（内部同时在后台线程承载热驻管道服务），就绪瞬间立即 Flush 输出 JSON，
+            // 随后持续驻留维持宿主 Job Object 不断连，直到 `sdv-dev stop` 或隐藏窗口空闲超时自退！
+            if ((first == "start" || first == "restart") && HasHoldFlag(args))
+            {
+                return RunWorkerDirect(workerExe, args);
+            }
+
             // Route through active daemon when alive; automatically evict & respawn if `sdv-dev-worker.exe` on disk was rebuilt!
             string cwd = Environment.CurrentDirectory;
             long workerStamp = GetWorkerBinaryStamp(workerExe);
             if (IsDaemonAlive())
             {
-                if (TrySendToDaemon("EXEC", cwd, args, workerStamp, connectTimeoutMs: 1500, out int exitCode, out string stdout, out string stderr))
+                if (TrySendToDaemon("EXEC", cwd, args, workerStamp, connectTimeoutMs: 1500, handshakeTimeoutMs: 2800, out int exitCode, out string stdout, out string stderr))
                 {
+                    if (exitCode == BusyFallbackExitCode)
+                    {
+                        // 守护进程正在跑其他长任务，无需杀掉 daemon，直接在本进程内无阻塞回退执行！
+                        return RunWorkerDirect(workerExe, args);
+                    }
                     if (exitCode != StaleDaemonExitCode)
                     {
                         if (!string.IsNullOrEmpty(stdout)) Console.Out.Write(stdout);
@@ -146,14 +161,15 @@ namespace SdvDevClient
                 }
                 else
                 {
-                    // 可能遇到了旧版 SDVD1 协议守护进程，主动清理后再拉新版
-                    StopDaemonAndWait();
+                    // 守护进程在 2.8s 硬握手超时内未响应（或旧协议不兼容）：自动清理僵死旧 daemon 并直接回退本地执行，绝不死等 90 秒！
+                    StopDaemonAndWait(maxGraceMs: 600);
+                    return RunWorkerDirect(workerExe, args);
                 }
             }
 
             // No daemon alive: spawn background auto-idle daemon (attempting CREATE_BREAKAWAY_FROM_JOB so even
             // `start`/`restart` run inside a job-detached warm daemon when the parent Job permits breakaway!)
-            if (SpawnBackgroundDaemon(workerExe))
+            if (SpawnBackgroundDaemon(workerExe, autoSpawned: true))
             {
                 var sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds < 2500)
@@ -161,18 +177,32 @@ namespace SdvDevClient
                     Thread.Sleep(8);
                     if (!IsDaemonAlive())
                         continue;
-                    if (TrySendToDaemon("EXEC", cwd, args, workerStamp, connectTimeoutMs: 400, out int exitCode, out string stdout, out string stderr) &&
-                        exitCode != StaleDaemonExitCode)
+                    if (TrySendToDaemon("EXEC", cwd, args, workerStamp, connectTimeoutMs: 400, handshakeTimeoutMs: 2500, out int exitCode, out string stdout, out string stderr))
                     {
-                        if (!string.IsNullOrEmpty(stdout)) Console.Out.Write(stdout);
-                        if (!string.IsNullOrEmpty(stderr)) Console.Error.Write(stderr);
-                        return exitCode;
+                        if (exitCode == BusyFallbackExitCode)
+                            return RunWorkerDirect(workerExe, args);
+                        if (exitCode != StaleDaemonExitCode)
+                        {
+                            if (!string.IsNullOrEmpty(stdout)) Console.Out.Write(stdout);
+                            if (!string.IsNullOrEmpty(stderr)) Console.Error.Write(stderr);
+                            return exitCode;
+                        }
                     }
                 }
             }
 
             // Graceful fallback: execute worker directly if pipe connection couldn't be established
             return RunWorkerDirect(workerExe, args);
+        }
+
+        private static bool HasHoldFlag(string[] args)
+        {
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--hold", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
 
         private static bool ShouldCaptureStdin(string first, string[] args)
@@ -450,7 +480,7 @@ namespace SdvDevClient
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
-        private static bool SpawnBackgroundDaemon(string workerExe)
+        private static bool SpawnBackgroundDaemon(string workerExe, bool autoSpawned = true)
         {
             try
             {
@@ -464,7 +494,8 @@ namespace SdvDevClient
                 string? workDir = Path.GetDirectoryName(workerExe);
                 uint baseFlags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
 
-                // 优先尝试脱离当前临时命令行作业组，防止同步命令结束时后台守护进程与游戏被宿主连坐回收；无权限时自动回退
+                // 优先尝试脱离当前临时命令行作业组，若成功 breakaway 则已彻底独立，无需打 `--auto-spawned` 受限标记；
+                // 无权限（宿主沙盒禁止 breakaway）时自动降级为普通创建，并在 autoSpawned=true 时标记 `--auto-spawned` 以便 `start` 准确给出保活指引。
                 bool ok = CreateProcessW(
                     workerExe,
                     cmdLine,
@@ -479,7 +510,8 @@ namespace SdvDevClient
 
                 if (!ok && Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED)
                 {
-                    cmdLine = new StringBuilder($"{QuoteWindowsArg(workerExe)} --daemon");
+                    string fallbackArgs = autoSpawned ? "--daemon --auto-spawned" : "--daemon";
+                    cmdLine = new StringBuilder($"{QuoteWindowsArg(workerExe)} {fallbackArgs}");
                     ok = CreateProcessW(
                         workerExe,
                         cmdLine,
@@ -506,41 +538,56 @@ namespace SdvDevClient
             }
         }
 
-        public static bool StopDaemonAndWait()
+        private static string GetDaemonPidFilePath()
         {
-            bool signaled = TrySendToDaemon("SHUTDOWN", Environment.CurrentDirectory, Array.Empty<string>(), expectedWorkerStamp: 0L, connectTimeoutMs: 250, out _, out _, out _);
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "sdv-dev");
+            return Path.Combine(dir, $"{GetDaemonPipeName()}.pid");
+        }
 
-            var procs = Process.GetProcessesByName("sdv-dev-worker");
-            if (procs.Length == 0)
-                return signaled;
-
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 3500)
+        public static bool StopDaemonAndWait(int maxGraceMs = 2000)
+        {
+            // 先在发 SHUTDOWN 前读取独立 daemon 的精确 PID 文件（严禁按进程名通杀全部 `sdv-dev-worker`，否则会误杀正在保活的 `start --hold` 进程！）
+            int daemonPid = 0;
+            string pidFile = GetDaemonPidFilePath();
+            try
             {
-                bool anyAlive = false;
-                foreach (var p in procs)
+                if (File.Exists(pidFile))
+                    int.TryParse(File.ReadAllText(pidFile).Trim(), out daemonPid);
+            }
+            catch { }
+
+            bool signaled = TrySendToDaemon("SHUTDOWN", Environment.CurrentDirectory, Array.Empty<string>(), expectedWorkerStamp: 0L, connectTimeoutMs: 200, handshakeTimeoutMs: 500, out _, out _, out _);
+
+            if (daemonPid <= 0)
+            {
+                // 等待互斥锁自行释放即可，绝不通杀其他 worker 实例
+                var swMutex = Stopwatch.StartNew();
+                while (swMutex.ElapsedMilliseconds < maxGraceMs)
                 {
-                    try
-                    {
-                        if (!p.HasExited)
-                            anyAlive = true;
-                    }
-                    catch { }
+                    if (!IsDaemonAlive())
+                        return true;
+                    Thread.Sleep(40);
                 }
-                if (!anyAlive)
-                    return true;
-                Thread.Sleep(40);
+                return signaled;
             }
 
-            foreach (var p in procs)
+            Process? daemonProc = null;
+            try { daemonProc = Process.GetProcessById(daemonPid); }
+            catch { return true; }
+
+            using (daemonProc)
             {
                 try
                 {
-                    if (!p.HasExited)
-                    {
-                        p.Kill();
-                        p.WaitForExit(2000);
-                    }
+                    string pName = daemonProc.ProcessName;
+                    if (!pName.StartsWith("sdv-dev", StringComparison.OrdinalIgnoreCase))
+                        return signaled;
+
+                    if (daemonProc.WaitForExit(maxGraceMs))
+                        return true;
+
+                    daemonProc.Kill();
+                    daemonProc.WaitForExit(1500);
                 }
                 catch { }
             }
@@ -568,6 +615,7 @@ namespace SdvDevClient
             string[] args,
             long expectedWorkerStamp,
             int connectTimeoutMs,
+            int handshakeTimeoutMs,
             out int exitCode,
             out string stdout,
             out string stderr)
@@ -578,12 +626,11 @@ namespace SdvDevClient
 
             try
             {
-                using var pipe = new NamedPipeClientStream(".", GetDaemonPipeName(), PipeDirection.InOut, PipeOptions.None);
+                // 必须启用 PipeOptions.Asynchronous，使 Windows 底层创建 Overlapped 管道句柄，从而让首帧握手超时取消 (CancellationToken) 精确到毫秒生效！
+                using var pipe = new NamedPipeClientStream(".", GetDaemonPipeName(), PipeDirection.InOut, PipeOptions.Asynchronous);
                 pipe.Connect(connectTimeoutMs);
 
                 using var bw = new BinaryWriter(pipe, new UTF8Encoding(false), leaveOpen: true);
-                using var br = new BinaryReader(pipe, Encoding.UTF8, leaveOpen: true);
-
                 bw.Write(ProtocolMagic);
                 bw.Write(expectedWorkerStamp);
                 bw.Write(mode);
@@ -593,9 +640,24 @@ namespace SdvDevClient
                     bw.Write(args[i] ?? string.Empty);
                 bw.Flush();
 
+                byte[] firstByteBuf = new byte[1];
+                using (var handshakeCts = new CancellationTokenSource(handshakeTimeoutMs))
+                {
+                    int readCount = pipe.ReadAsync(firstByteBuf, 0, 1, handshakeCts.Token).GetAwaiter().GetResult();
+                    if (readCount != 1)
+                        return false;
+                }
+
+                using var br = new BinaryReader(pipe, Encoding.UTF8, leaveOpen: true);
+                byte frameType = firstByteBuf[0];
+
+                if (frameType == FrameAccepted)
+                {
+                    frameType = br.ReadByte();
+                }
+
                 while (true)
                 {
-                    byte frameType = br.ReadByte();
                     if (frameType == FrameProgressStderr)
                     {
                         string progressLine = br.ReadString();
@@ -604,8 +666,12 @@ namespace SdvDevClient
                             Console.Error.WriteLine(progressLine);
                             Console.Error.Flush();
                         }
+                        frameType = br.ReadByte();
                         continue;
                     }
+
+                    if (frameType != FrameFinalResult)
+                        return false;
 
                     exitCode = br.ReadInt32();
                     stdout = br.ReadString();

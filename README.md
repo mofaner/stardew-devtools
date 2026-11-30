@@ -50,6 +50,7 @@ sdv-dev gen-gmcm .\MyShaderMod
 sdv-dev build .\MyShaderMod --deploy
 sdv-dev check .\MyShaderMod
 sdv-dev pack .\MyShaderMod
+sdv-dev publish .\MyShaderMod --changelog "修复姜岛水面 UV；优化雨夜与雷暴色调" # 走 N 网官方 API v3 免验证一键直传更新并自动归档旧版
 ```
 `sdv-dev check` 会同时检查：
 - 1.6 `GameData` 字段名与类型（含 `Data/TriggerActions` 等 `List<T>` 数组表与食谱斜杠表）；
@@ -73,14 +74,16 @@ sdv-dev map-check assets/IslandBay.tmx --entry 10,2
 ### 4. 隔离进档实测、免重启调参、视觉对比/连拍、时光机快照与性能采样
 通过 `--isolated --test-world` 在独立 `--mods-path` 下秒进测试档（不碰个人存档；玩家已开可见窗口时 `restart` 默认同桌面原位刷新，不想弹窗口则加 `--background` 切为后台隐藏模式）：
 ```powershell
-sdv-dev start --isolated --no-console --project .\MyShaderMod --test-world # 只显示游戏画面窗口、不弹 SMAPI 黑框控制台！
+sdv-dev start --isolated --no-console --hold --project .\MyShaderMod --test-world # 免黑框启动并维持宿主 Daemon 保活（加 --background 离屏隐藏且空闲超时自毁）
 sdv-dev window --background                                # 运行中免重启 10ms 秒切为离屏隐藏模式（--show 切回桌面）
 sdv-dev reload-assets --project .\MyShaderMod              # 改完 .fx 着色器免重启 0.2s 自动重编并热刷内存 Effect！
+sdv-dev env --weather storm --time 2000 --flash 0.95       # 秒切雨夜/雷暴并定格闪电瞬间（防每帧衰减；--weather sun 恢复晴天）
 sdv-dev world --zoom 0.80 --time 1800                      # 安全切换视野缩放（自动重建 Game1.screen 防右侧 UV 撕裂）
 sdv-dev config Author.MyShaderMod --set SunsetWarmth=1.4   # 0.05 秒免重启实时改内存配置（加 --reset 一键恢复默认）
 sdv-dev screenshot --ab-compare Author.MyShaderMod -o ab.png # 同机位一键拍「关闭 vs 开启」左右对比图
+sdv-dev screenshot --tour "Town:82,56@1630;IslandSouth:20,35@1200" -o tour.png # 多场景自动无敌巡检直出 NxM 审片总览图
 sdv-dev screenshot --burst 4 --pan-test -o motion_grid.png   # 动态连拍 2x2 时序四宫格（审波纹动画与镜头残影）
-sdv-dev warp Farm 64 15
+sdv-dev warp Town 28 67 --bypass-festival                  # 清锁瞬移并自动绕过春 13 蛋蛋节等节庆封路拦截
 sdv-dev interact --place "(BC)12" 65,16
 sdv-dev interact --drop-in "(O)258" 65,16
 sdv-dev world --advance-days 7
@@ -89,11 +92,12 @@ sdv-dev interact --right-click 65,16
 sdv-dev ui-click --response 0                  # 秒点问答选项（自动跳过 750ms 保护锁）
 sdv-dev input --hold W --ticks 30              # 无焦点真实按帧走动/冲刺/蓄力（兼容 --background 后台窗口！）
 sdv-dev input --move 350,230 --ticks 4         # 注入虚拟鼠标悬停，直接抓回自定义菜单 hoverText Tooltip
-sdv-dev input --gamepad DPadDown,DPadRight     # 逐拍模拟手柄方向键，验证菜单 neighborID 焦点跳转轨迹
+sdv-dev pad --press "LT+LeftStick,LB,DPadDown,A" # 手柄组合键与焦点跳转模拟（同步注入底层 GamePadState 扳机/摇杆状态）
 sdv-dev screenshot --mode screen --ui-overlay --out menu_debug.png
 sdv-dev schedule-check Abigail --key spring    # 实机跑原版寻路校验 NPC 全天日程是否可达
 sdv-dev harmony StardewValley.Object:performObjectDropInAction --il
-sdv-dev profile --seconds 5 --top 10           # 采样帧率、GC 速率及 SMAPI 事件 / Harmony 耗时热点
+sdv-dev bench --ticks 300 --walk-dir right --zoom 1.05 # 进程内原生压测精确 FPS / 1% Low / drawMs / updateMs / GC 增量
+sdv-dev profile --seconds 5 --top 10           # 采样 SMAPI 事件回调与 Harmony 补丁耗时热点
 sdv-dev logs --level Error
 sdv-dev stop
 ```

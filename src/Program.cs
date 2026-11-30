@@ -13,7 +13,13 @@ namespace SdvKb
 
             if (args.Length > 0 && string.Equals(args[0], "--daemon", StringComparison.OrdinalIgnoreCase))
             {
-                return WorkerDaemonServer.RunDaemon();
+                bool autoSpawned = false;
+                for (int i = 1; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--auto-spawned", StringComparison.OrdinalIgnoreCase))
+                        autoSpawned = true;
+                }
+                return WorkerDaemonServer.RunDaemon(autoSpawned);
             }
 
             try

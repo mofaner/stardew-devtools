@@ -96,9 +96,10 @@ namespace SdvKb
                 "harmony" or "harmony-inspect" => RunHarmony(rest),
                 "asset" or "asset-inspect" => RunAsset(rest),
                 "event-play" or "event" => RunEventPlay(rest),
-                "world" => RunWorld(rest),
+                "world" or "env" or "weather" => RunWorld(rest, cmd),
                 "interact" => RunInteract(rest),
                 "profile" => RunProfile(rest),
+                "bench" or "fps" => RunBench(rest),
                 "checkpoint" or "cp-save" => RunCheckpoint(rest),
                 "schedule-check" or "schedule" => RunScheduleCheck(rest),
                 "mp" or "multiplayer" => RunMultiplayer(rest),
@@ -113,7 +114,8 @@ namespace SdvKb
                 "player" => RunPlayer(rest),
                 "ui" => RunUi(rest),
                 "ui-click" => RunUiClick(rest),
-                "input" or "key" or "keys" or "gamepad" => RunInput(rest),
+                "input" or "key" or "keys" => RunInput(rest, forceGamepadDefault: false),
+                "pad" or "gamepad" => RunInput(rest, forceGamepadDefault: true),
                 "logs" => RunLogs(rest),
 
                 _ => UnknownCommand(cmd)
@@ -1282,17 +1284,27 @@ namespace SdvKb
 
         private static int RunStart(string[] args)
         {
+            EnsureCommandOptions(
+                "start",
+                args,
+                new[] { "--game-path", "-g", "--save", "-s", "--project", "-p", "--mods-path", "--extra-mods", "--with-mods", "--timeout", "-t", "--idle-timeout" },
+                "--isolated", "--test-world", "--new-test-save", "--reset-test-world", "--background", "--no-window", "--headless", "--visible",
+                "--no-console", "--hide-console", "--show-console", "--no-focus", "--hold");
+
             var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
             string? save = GetOption(args, "--save", "-s");
             string? project = GetOption(args, "--project", "-p");
             string? modsPath = GetOption(args, "--mods-path");
             string? withModsRaw = GetOption(args, "--extra-mods", "--with-mods");
+            string? idleStr = GetOption(args, "--idle-timeout");
             bool isolated = HasFlag(args, "--isolated");
             bool testWorld = HasFlag(args, "--test-world", "--new-test-save");
             bool resetTestWorld = HasFlag(args, "--reset-test-world");
             bool background = HasFlag(args, "--background", "--no-window", "--headless") && !HasFlag(args, "--visible");
             bool hideConsole = HasFlag(args, "--no-console", "--hide-console") && !HasFlag(args, "--show-console");
             bool noFocus = HasFlag(args, "--no-focus");
+            bool hold = HasFlag(args, "--hold");
+            int? idleTimeoutMin = int.TryParse(idleStr, out int imv) && imv >= 0 ? imv : (int?)null;
             var extraMods = ParseCsvList(withModsRaw);
             int defaultTimeout = (extraMods.Count > 0 || !isolated) ? 240 : 90;
             int timeout = GetIntOption(args, "--timeout", "-t", defaultValue: defaultTimeout);
@@ -1309,8 +1321,10 @@ namespace SdvKb
                 resetTestWorld: resetTestWorld,
                 background: background,
                 noFocus: noFocus,
-                hideConsole: hideConsole);
-            Console.WriteLine(json);
+                hideConsole: hideConsole,
+                hold: hold,
+                idleTimeoutMinutes: idleTimeoutMin);
+            LiveGameController.PrintAndHoldIfRequested(json, hold);
             return 0;
         }
 
@@ -1350,17 +1364,27 @@ namespace SdvKb
 
         private static int RunRestart(string[] args)
         {
+            EnsureCommandOptions(
+                "restart",
+                args,
+                new[] { "--game-path", "-g", "--project", "-p", "--save", "-s", "--mods-path", "--extra-mods", "--with-mods", "--timeout", "-t", "--idle-timeout" },
+                "--isolated", "--full-mods", "--test-world", "--new-test-save", "--reset-test-world", "--cold", "--force",
+                "--same-desktop", "--keep-window", "--visible", "--focus", "--no-focus", "--background", "--no-window", "--headless",
+                "--no-console", "--hide-console", "--show-console", "--hold");
+
             var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
             string? project = GetOption(args, "--project", "-p");
             string? save = GetOption(args, "--save", "-s");
             string? modsPath = GetOption(args, "--mods-path");
             string? withModsRaw = GetOption(args, "--extra-mods", "--with-mods");
+            string? idleStr = GetOption(args, "--idle-timeout");
             bool isolated = HasFlag(args, "--isolated");
             bool fullMods = HasFlag(args, "--full-mods");
             bool testWorld = HasFlag(args, "--test-world", "--new-test-save");
             bool resetTestWorld = HasFlag(args, "--reset-test-world");
             bool cold = HasFlag(args, "--cold");
             bool force = HasFlag(args, "--force");
+            bool hold = HasFlag(args, "--hold");
             bool sameDesktop = HasFlag(args, "--same-desktop", "--keep-window", "--visible");
             bool noFocus = !HasFlag(args, "--focus");
             bool? bgOverride = HasFlag(args, "--background", "--no-window", "--headless")
@@ -1369,6 +1393,7 @@ namespace SdvKb
             bool? hideConsoleOverride = HasFlag(args, "--no-console", "--hide-console")
                 ? true
                 : (HasFlag(args, "--show-console") ? false : (bool?)null);
+            int? idleTimeoutMin = int.TryParse(idleStr, out int imv) && imv >= 0 ? imv : (int?)null;
             var extraMods = ParseCsvList(withModsRaw);
             int defaultTimeout = (extraMods.Count > 0 || fullMods) ? 240 : 90;
             int timeout = GetIntOption(args, "--timeout", "-t", defaultValue: defaultTimeout);
@@ -1389,8 +1414,10 @@ namespace SdvKb
                 backgroundOverride: bgOverride,
                 sameDesktopExplicit: sameDesktop,
                 noFocus: noFocus,
-                hideConsoleOverride: hideConsoleOverride);
-            Console.WriteLine(json);
+                hideConsoleOverride: hideConsoleOverride,
+                hold: hold,
+                idleTimeoutMinutes: idleTimeoutMin);
+            LiveGameController.PrintAndHoldIfRequested(json, hold);
             return 0;
         }
 
@@ -1508,13 +1535,23 @@ namespace SdvKb
 
         private static int RunWarp(string[] args)
         {
-            EnsureCommandOptions("warp", args, new[] { "--facing", "-f", "--screen" }, "--facing-up", "--skip-events", "--allow-events", "--keep-events");
+            EnsureCommandOptions(
+                "warp",
+                args,
+                new[] { "--facing", "-f", "--screen" },
+                "--facing-up", "--skip-events", "--allow-events", "--keep-events", "--bypass-festival", "--no-bypass-festival");
             int facing = GetIntOption(args, "--facing", "-f", defaultValue: 2);
             string? screen = GetOption(args, "--screen");
             if (HasFlag(args, "--facing-up")) facing = 0;
             bool skipEventsFlag = HasFlag(args, "--skip-events");
             bool allowEventsFlag = HasFlag(args, "--allow-events", "--keep-events");
             bool? skipEvents = skipEventsFlag ? true : (allowEventsFlag ? false : (bool?)null);
+
+            bool? bypassFestival = null;
+            if (HasFlag(args, "--bypass-festival"))
+                bypassFestival = true;
+            else if (HasFlag(args, "--no-bypass-festival") || allowEventsFlag)
+                bypassFestival = false;
 
             var pos = GetPositionalList(args, "--facing", "-f", "--screen");
             if (pos.Count == 0)
@@ -1548,6 +1585,7 @@ namespace SdvKb
                 y,
                 facing,
                 skipEvents,
+                bypassFestival,
                 screen
             }, out bool warpOk);
             Console.WriteLine(warpResp);
@@ -1588,7 +1626,7 @@ namespace SdvKb
             {
                 "--mode", "-m", "--out", "--output", "-o", "--scale", "-s", "--zoom", "-z", "--screen",
                 "--ab-compare", "--ab", "--ab-toggle", "--interval-ticks", "--interval-ms", "--pan",
-                "--at", "--time", "--weather", "--tour", "--settle-ticks"
+                "--at", "--time", "--weather", "--season", "--flash", "--tour", "--settle-ticks"
             };
             EnsureCommandOptions("screenshot", args, valOpts, "--ui-overlay", "--ui", "--burst", "--grid", "--pan-test", "--godmode");
 
@@ -1607,6 +1645,8 @@ namespace SdvKb
             string? atSpec = GetOption(args, "--at");
             string? timeStr = GetOption(args, "--time");
             string? weatherStr = GetOption(args, "--weather");
+            string? seasonStr = GetOption(args, "--season");
+            string? flashStr = GetOption(args, "--flash");
             string? tourRaw = GetOption(args, "--tour");
             int? settleTicksOpt = int.TryParse(GetOption(args, "--settle-ticks"), out int stv) && stv > 0 ? stv : (int?)null;
             int? reqTime = int.TryParse(timeStr, out int tmv) ? tmv : (int?)null;
@@ -1650,28 +1690,39 @@ namespace SdvKb
                 if (tourStops.Count == 0)
                     throw new ArgumentException($"No valid stops parsed from `--tour {tourRaw}` (expected e.g. `Town:82,56@1630;IslandSouth:20,35@1200`).");
 
-                if (!string.IsNullOrWhiteSpace(weatherStr))
+                if (!string.IsNullOrWhiteSpace(weatherStr) || !string.IsNullOrWhiteSpace(seasonStr) || !string.IsNullOrWhiteSpace(flashStr))
                 {
-                    BridgeClient.SendRequired(new { action = "world_control", weather = weatherStr, screen }, connectTimeoutMs: 5000);
+                    BridgeClient.SendRequired(new { action = "world_control", season = seasonStr, weather = weatherStr, flash = flashStr, screen }, connectTimeoutMs: 5000);
                 }
 
-                string tourResp = BridgeClient.SendJsonAllowingLogicalFailure(new
+                try
                 {
-                    action = "screenshot_advanced",
-                    captureMode = "tour",
-                    outPath = fullOut,
-                    tourStops,
-                    time = reqTime,
-                    settleTicks = settleTicksOpt ?? 4,
-                    zoom = tempZoom,
-                    screen
-                }, out bool tourOk, connectTimeoutMs: 5000);
-                Console.WriteLine(tourResp);
-                return tourOk ? 0 : 1;
+                    string tourResp = BridgeClient.SendJsonAllowingLogicalFailure(new
+                    {
+                        action = "screenshot_advanced",
+                        captureMode = "tour",
+                        outPath = fullOut,
+                        tourStops,
+                        time = reqTime,
+                        settleTicks = settleTicksOpt ?? 4,
+                        zoom = tempZoom,
+                        screen
+                    }, out bool tourOk, connectTimeoutMs: 5000);
+                    Console.WriteLine(tourResp);
+                    return tourOk ? 0 : 1;
+                }
+                finally
+                {
+                    if (!string.IsNullOrWhiteSpace(flashStr))
+                    {
+                        try { BridgeClient.SendJsonAllowingLogicalFailure(new { action = "world_control", flash = "off", screen }, out _); } catch { }
+                    }
+                }
             }
 
-            // 单令场景预置（`--at Town:82,56` / `--time 1630` / `--weather sun` / `--godmode`）
+            // 单令场景预置（`--at Town:82,56` / `--time 1630` / `--weather storm` / `--season summer` / `--flash 0.95` / `--godmode`）
             bool restoreGodModeOffAfter = false;
+            bool restoreTempFlashOffAfter = !string.IsNullOrWhiteSpace(flashStr);
             try
             {
                 if (godmodeFlag)
@@ -1686,13 +1737,15 @@ namespace SdvKb
                     }
                 }
 
-                if (reqTime.HasValue || !string.IsNullOrWhiteSpace(weatherStr))
+                if (reqTime.HasValue || !string.IsNullOrWhiteSpace(weatherStr) || !string.IsNullOrWhiteSpace(seasonStr) || !string.IsNullOrWhiteSpace(flashStr))
                 {
                     BridgeClient.SendRequired(new
                     {
                         action = "world_control",
+                        season = seasonStr,
                         time = reqTime,
                         weather = weatherStr,
+                        flash = flashStr,
                         screen
                     }, connectTimeoutMs: 5000);
                 }
@@ -1723,7 +1776,7 @@ namespace SdvKb
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(atSpec) || reqTime.HasValue || !string.IsNullOrWhiteSpace(weatherStr))
+                if (!string.IsNullOrWhiteSpace(atSpec) || reqTime.HasValue || !string.IsNullOrWhiteSpace(weatherStr) || !string.IsNullOrWhiteSpace(seasonStr) || !string.IsNullOrWhiteSpace(flashStr))
                 {
                     BridgeClient.SendRequired(new { action = "wait_ticks", ticks = settleTicksOpt ?? 3 }, connectTimeoutMs: 5000);
                 }
@@ -1810,6 +1863,10 @@ namespace SdvKb
             }
             finally
             {
+                if (restoreTempFlashOffAfter)
+                {
+                    try { BridgeClient.SendJsonAllowingLogicalFailure(new { action = "world_control", flash = "off", screen }, out _); } catch { }
+                }
                 if (restoreGodModeOffAfter)
                 {
                     try { BridgeClient.SendJsonAllowingLogicalFailure(new { action = "player", invincible = false, screen }, out _); } catch { }
@@ -2131,19 +2188,21 @@ namespace SdvKb
             return 0;
         }
 
-        private static int RunInput(string[] args)
+        private static int RunInput(string[] args, bool forceGamepadDefault = false)
         {
+            string cmdLabel = forceGamepadDefault ? "pad" : "input";
             string[] valOpts =
             {
                 "--hold", "--press", "--tap", "--keys", "--gamepad",
                 "--move", "--hover", "--xy", "--aim-tile",
                 "--click", "--scroll",
                 "--ticks", "-t", "--interval-ticks", "--interval-ms", "--settle-ticks",
-                "--out", "-o", "--screen"
+                "--out", "--output", "-o", "--screen"
             };
-            EnsureCommandOptions("input", args, valOpts);
+            EnsureCommandOptions(cmdLabel, args, valOpts);
 
             string? hold = GetOption(args, "--hold");
+            string? gamepadSeqOpt = GetOption(args, "--gamepad");
             string? seqRaw = GetOption(args, "--press", "--tap", "--keys", "--gamepad");
             string? moveStr = GetOption(args, "--move", "--hover", "--xy");
             string? aimTileStr = GetOption(args, "--aim-tile");
@@ -2153,10 +2212,11 @@ namespace SdvKb
             string? intervalTicksStr = GetOption(args, "--interval-ticks");
             string? intervalMsStr = GetOption(args, "--interval-ms");
             string? settleStr = GetOption(args, "--settle-ticks");
-            string? outPath = GetOption(args, "--out", "-o");
+            string? outPath = GetOption(args, "--out", "--output", "-o");
             string? screen = GetOption(args, "--screen");
+            bool preferGamepad = forceGamepadDefault || !string.IsNullOrWhiteSpace(gamepadSeqOpt);
 
-            // 若没有传显式键值选项但给了位置参数（如 `sdv-dev input DPadDown,DPadRight`），视为按键序列
+            // 若没有传显式键值选项但给了位置参数（如 `sdv-dev pad LT+LeftStick,LB,DPadDown,A`），视为按键序列
             string posQuery = GetPositionalQuery(args, valOpts);
             if (string.IsNullOrWhiteSpace(seqRaw) && string.IsNullOrWhiteSpace(hold) && !string.IsNullOrWhiteSpace(posQuery))
                 seqRaw = posQuery;
@@ -2176,7 +2236,7 @@ namespace SdvKb
 
             if (string.IsNullOrWhiteSpace(hold) && sequence.Count == 0 && !movePt.HasValue && !aimPt.HasValue && !scroll.HasValue && string.IsNullOrWhiteSpace(click))
             {
-                PrintHelp("input");
+                PrintHelp(cmdLabel);
                 return 1;
             }
 
@@ -2184,6 +2244,7 @@ namespace SdvKb
             Console.WriteLine(BridgeClient.SendRequired(new
             {
                 action = "input_simulate",
+                preferGamepad,
                 hold,
                 sequence = sequence.Count > 0 ? sequence : null,
                 move = movePt.HasValue ? $"{movePt.Value.X},{movePt.Value.Y}" : null,
@@ -2300,6 +2361,38 @@ namespace SdvKb
                 action = "profile",
                 seconds,
                 top
+            }, connectTimeoutMs: 5000));
+            return 0;
+        }
+
+        private static int RunBench(string[] args)
+        {
+            string[] valOpts = { "--ticks", "-t", "--seconds", "-s", "--walk-dir", "--walk", "-w", "--zoom", "-z", "--screen" };
+            EnsureCommandOptions("bench", args, valOpts, "--godmode", "--invincible");
+
+            string? ticksStr = GetOption(args, "--ticks", "-t");
+            string? secStr = GetOption(args, "--seconds", "-s");
+            string? walkDir = GetOption(args, "--walk-dir", "--walk", "-w");
+            string? zoomStr = GetOption(args, "--zoom", "-z");
+            string? screen = GetOption(args, "--screen");
+            bool? godmode = HasFlag(args, "--godmode", "--invincible") ? true : (bool?)null;
+
+            int ticks = 300;
+            if (int.TryParse(ticksStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int tv) && tv > 0)
+                ticks = tv;
+            else if (double.TryParse(secStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double sv) && sv > 0)
+                ticks = Math.Max(10, (int)Math.Round(sv * 60.0));
+
+            float? zoom = float.TryParse(zoomStr, NumberStyles.Float, CultureInfo.InvariantCulture, out float zv) && zv > 0.05f ? zv : (float?)null;
+
+            Console.WriteLine(BridgeClient.SendRequired(new
+            {
+                action = "bench",
+                ticks,
+                walkDir,
+                zoom,
+                godmode,
+                screen
             }, connectTimeoutMs: 5000));
             return 0;
         }
@@ -2514,13 +2607,22 @@ namespace SdvKb
             return 0;
         }
 
-        private static int RunWorld(string[] args)
+        private static int RunWorld(string[] args, string invokedCmd = "world")
         {
+            string[] valOpts =
+            {
+                "--season", "-s", "--day", "-d", "--year", "-y", "--time", "-t",
+                "--weather", "-w", "--flash", "--money", "--friendship", "--add-item", "--give",
+                "--mail", "--advance-days", "--days", "--zoom", "-z", "--screen"
+            };
+            EnsureCommandOptions(invokedCmd, args, valOpts, "--refill", "--save", "--status");
+
             string? season = GetOption(args, "--season", "-s");
             string? dayStr = GetOption(args, "--day", "-d");
             string? yearStr = GetOption(args, "--year", "-y");
             string? timeStr = GetOption(args, "--time", "-t");
             string? weather = GetOption(args, "--weather", "-w");
+            string? flash = GetOption(args, "--flash");
             string? moneyStr = GetOption(args, "--money");
             string? friendship = GetOption(args, "--friendship");
             string? addItem = GetOption(args, "--add-item", "--give");
@@ -2530,6 +2632,7 @@ namespace SdvKb
             string? screen = GetOption(args, "--screen");
             bool refill = HasFlag(args, "--refill");
             bool save = HasFlag(args, "--save");
+            bool statusOnly = HasFlag(args, "--status");
 
             int? day = int.TryParse(dayStr, out int dv) ? dv : (int?)null;
             int? year = int.TryParse(yearStr, out int yv) ? yv : (int?)null;
@@ -2538,10 +2641,10 @@ namespace SdvKb
             int? advanceDays = int.TryParse(advStr, out int av) ? av : (int?)null;
             float? zoom = float.TryParse(zoomStr, NumberStyles.Float, CultureInfo.InvariantCulture, out float zv) && zv > 0.05f ? zv : (float?)null;
 
-            if (season == null && !day.HasValue && !year.HasValue && !time.HasValue && weather == null &&
+            if (!statusOnly && season == null && !day.HasValue && !year.HasValue && !time.HasValue && weather == null && flash == null &&
                 !money.HasValue && friendship == null && addItem == null && mail == null && !advanceDays.HasValue && !zoom.HasValue && !refill)
             {
-                PrintHelp("world");
+                PrintHelp(invokedCmd);
                 return 1;
             }
 
@@ -2553,6 +2656,7 @@ namespace SdvKb
                 year,
                 time,
                 weather,
+                flash,
                 money,
                 refill,
                 friendship,
@@ -2632,7 +2736,17 @@ namespace SdvKb
 
         private static int UnknownCommand(string cmd)
         {
-            Console.Error.WriteLine($"Unknown subcommand: `{cmd}`. Run `sdv-dev help` to view all commands.");
+            string? suggestion = FindBestCandidate(cmd, new[]
+            {
+                "api", "decompile", "schema", "data", "doc", "status", "sync",
+                "deps", "new", "gen-gmcm", "shader", "check", "build", "pack", "publish",
+                "tilesheet", "sprite", "map-inspect", "map-render", "map-prefab", "map-extract", "map-stamp", "map-autotile", "map-check", "map-find-space",
+                "live", "window", "saves", "start", "restart", "reload", "reload-assets", "config", "screenshot",
+                "input", "pad", "interact", "checkpoint", "schedule-check", "asset", "harmony", "profile", "bench",
+                "event-play", "world", "env", "mp", "warp", "wait", "eval", "cmd", "player", "ui", "ui-click", "logs", "menu", "stop"
+            });
+            string hint = suggestion != null ? $" Did you mean `{suggestion}`?" : string.Empty;
+            Console.Error.WriteLine($"Unknown subcommand: `{cmd}`.{hint} Run `sdv-dev help` to view all commands.");
             return 1;
         }
 
@@ -2685,22 +2799,22 @@ OPTIONS:
 
 实机自动化控制、免重启调参、视觉对比/连拍、快照与性能探针:
   live / window / saves       查看进程与真实窗口可见性 (`windowVisible`/`desktopName`)、运行期秒切前后台/隐藏控制台 (`window`)、列出存档
-  start                       启动 SMAPI（`--isolated` 隔离秒开、`--no-console` 只显示游戏画面不弹黑框、`--background` 离屏隐藏运行）
+  start                       启动 SMAPI（`--isolated` 隔离秒开、`--hold` 配合宿主 Daemon 保活、`--no-console` 免黑框、`--background` 离屏隐藏）
   restart                     先 check+build（失败保留原进程），通过后无锁暂存热重启（支持 `--same-desktop` 无焦点原位刷新 / `--background`）
   reload / reload-assets      免重启热重载 CP 包，或对 C#/CP 模组自动重编 `.fx` 并 0.2s 热刷内存 `Effect` 着色器与地图贴图
   config                      免重启 0.05 秒实时读取/修改/重置模组配置（`--get [Key]` / `--set Key=Val` / `--reset`）
-  screenshot                  实机截图：`--mode screen|map`、`--zoom 0.75` 大视野、`--ui-overlay`、`--ab-compare`、`--burst` 四宫格
-  input                       无焦点真实输入模拟：`--hold W --ticks 30` 走动/蓄力、`--move` 悬停抓 Tooltip、`--gamepad` 测手柄焦点跳转
+  screenshot                  实机截图：`--at`、`--time`、`--weather`、`--flash 0.95`、`--zoom`、`--tour` 巡检总览、`--ab-compare`、`--burst`
+  input / pad                 无焦点键鼠与手柄模拟：`input --hold W`、`pad --press LT+LeftStick,LB,DPadDown,A`（同步注入真实 `GamePadState`）
   interact                    世界交互模拟：`--place` 摆机器、`--drop-in` 投料、`--right-click` 右键收获/对话/开店、`--use-tool` 挥农具
   checkpoint                  测试档秒级时光机快照：`save`/`load`/`list`/`delete`（冷重启后也能 1 秒回档到精确分钟与坐标反复测分支）
   schedule-check              实机调用原版 `NPC.parseMasterSchedule` 推演 NPC 全天日程跨图寻路，排查不可达目标格或断链 Warp
   asset                       透视实机合并后的最终资产数据/贴图，支持 `--cp-trace` 抓取官方 Content Patcher `patch summary` 链路
   harmony                     查询实机 Harmony 补丁链；加 `--il` 导出经全部 Transpiler 改写后的实时 IL 指令序列与每段模组归属
-  profile                     按需动态采样（完事自动卸载 0 残留）：统计帧率、1% Low、GC 速率及耗时 Top N 的 SMAPI 事件与 Harmony 补丁
+  bench / profile             原生进程内压测 (`bench` 输出精准 FPS / `drawMs` / `updateMs` / `p99` / GC) 与方法级热点剖析 (`profile`)
   event-play                  剧情事件实时沙盒：按 EventID 强制重播（自动清已读）或通过 `--stdin` 直接预览原始 Event 脚本字符串
-  world                       确定性世界控制：改时间/季节/天气/好感/发物品/塞信件，支持 `--advance-days N` 驱动真实跨夜结算管线
+  env / world                 环境与世界控制：`--weather sun|rain|storm|wind|snow|greenrain`、`--season`、`--flash 0.95`（雷电定格）、跨夜结算
   mp                          本地分屏联机测试：列出分屏实例、`add-farmhand` 一键拉起客机，全系实机命令均支持 `--screen host|farmhand`
-  warp                        主线程同步瞬移玩家至指定地点与坐标（如 `sdv-dev warp IslandSouth 20 35`）
+  warp                        主线程清锁瞬移至指定地点与坐标（支持 `--bypass-festival` 绕过节庆封路，防假成功与结界重定向校验）
   eval                        在 SMAPI 主线程动态执行 C# 代码（默认内置 Publicizer 免反射直访私有成员、支持 `--stdin` 与 `--screen`）
   cmd / player / ui / ui-click / logs / menu / stop
   daemon-status / daemon-stop 查看或关闭 10 分钟空闲自退的热驻加速守护进程（重编后自动指纹校验淘汰旧进程）");
@@ -2739,25 +2853,27 @@ OPTIONS:
                     break;
 
                 case "input":
+                case "pad":
                 case "key":
                 case "keys":
                 case "gamepad":
-                    Console.WriteLine(@"# sdv-dev input — 无焦点真实键鼠 / 农具蓄力 / 鼠标悬停 Tooltip / 手柄焦点跳转按帧模拟
+                    Console.WriteLine(@"# sdv-dev input / pad — 无焦点真实键鼠 / 农具蓄力 / 鼠标悬停 Tooltip / 手柄组合键与焦点跳转模拟
 
 用法：
+  sdv-dev pad --press <Btn1[,Btn2:Ticks,...]> [--interval-ticks 4] [--out <shot.png>]
+      手柄专用快捷入口（自动启用手柄控制模式、同步写入底层 `GamePadState` 扳机/摇杆/肩键状态，且单字母 `A`/`B`/`X`/`Y` 自动映射为手柄 ABXY！）：
+      - 组合键唤起自定义菜单与翻页：`sdv-dev pad --press ""LT+LeftStick,LB,RB,DPadDown,A""`
+      - 长按手柄键测试滑块连发：`sdv-dev pad --hold DPadRight --ticks 35`
   sdv-dev input --hold <Button[+Button2]> [--ticks 30] [--aim-tile <x,y>] [--out <shot.png>]
       在进程内按帧注入持续按键（完全不抢玩家桌面键鼠焦点，兼容 `--background` 离屏窗口！）：
       - 真实物理走动/冲刺/碰撞/踩传送点：`sdv-dev input --hold W --ticks 30` 或 `--hold ""LeftShift+D"" --ticks 25`
       - 农具长按蓄力与释放：`sdv-dev input --aim-tile 65,16 --hold C --ticks 48`（记录 `maxToolPowerReached` 并自动跑完收招帧）
-  sdv-dev input --keys <Btn1[,Btn2:Ticks,...]> [--interval-ticks 3] [--out <shot.png>]
-  sdv-dev input --gamepad <DPadDown,DPadRight,ControllerA> [--interval-ticks 4]
-      自动临时启用手柄控制模式，逐拍注入手柄方向键/肩键/ABXY，完整返回菜单 `currentlySnappedComponent` 的焦点跳转轨迹 (`snapTrail`)！
   sdv-dev input --move <uiX,uiY> [--ticks 4] [--click left|right] [--scroll -120] [--out <hover.png>]
-      注入虚拟鼠标坐标触发 SMAPI `CursorMoved` 与菜单 `performHoverAction(x, y)`，直接抓回当前菜单的 `hoverText`、`hoverTitle`、`hoveredItem` 及可选悬停态截图！
+      注入虚拟鼠标坐标触发 SMAPI `CursorMoved` 与菜单 `performHoverAction(x, y)`，抓回 `hoverText`、`hoverTitle`、`hoveredItem`！
 
-常用按键名（兼容全部 SMAPI `SButton`）：
-  `W`,`A`,`S`,`D`, `C`(挥工具/确认), `X`(交互), `E`/`Escape`(菜单), `LeftShift`, `MouseLeft`, `MouseRight`,
-  `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`, `ControllerA`, `ControllerB`, `ControllerX`, `ControllerY`, `LeftShoulder`, `RightShoulder`");
+常用按键与手柄简写名（兼容全部 SMAPI `SButton`）：
+  手柄：`LT`, `RT`, `LB`, `RB`, `L3`/`LS`/`LeftStick`, `R3`/`RS`/`RightStick`, `DPadUp`/`Down`/`Left`/`Right`, `A`/`B`/`X`/`Y` (`ControllerA..Y`), `Start`, `Back`, `LStickUp/Down/Left/Right`
+  键鼠：`W`,`A`,`S`,`D`, `C`(工具), `X`(交互), `E`/`Escape`(菜单), `LeftShift`, `MouseLeft`, `MouseRight`");
                     break;
 
                 case "tilesheet":
@@ -2802,24 +2918,17 @@ OPTIONS:
                 case "wait":
                 case "sleep":
                 case "reload-assets":
-                    Console.WriteLine(@"# sdv-dev warp / reload-assets — 实机瞬移（自带进图剧情锁清理）与着色器/地图/贴图 0.2s 免重启热刷
+                    Console.WriteLine(@"# sdv-dev warp / reload-assets — 实机瞬移（自带进图剧情锁清理与节庆封路绕过）与着色器/地图/贴图 0.2s 免重启热刷
 
 用法：
-  sdv-dev warp <LocationName> [x] [y] [--facing 0..3] [--skip-events | --allow-events]
+  sdv-dev warp <LocationName> [x] [y] [--facing 0..3] [--skip-events | --allow-events] [--bypass-festival | --no-bypass-festival]
   sdv-dev wait [--ticks 20 | --ms 500 | --until-ready]
   sdv-dev reload-assets [--project <ModDir>] [--assets <Asset1,Asset2>] [--no-reload-map]
 
 说明：
-  - `warp` 执行前自动清掉残留状态锁（`killScreen` 昏迷黑屏、半途 `_isWarping`、`fadeToBlack`、`globalFade`）；若未传 `x y` 自动从地图中心螺旋挑选有 `Back` 图块且非门口的非空安全格；落地后核验目标地点（被结界改道标 `""redirected"": true`，传送未生效返回 `""ok"": false` 绝不假成功）；
+  - `warp` 执行前自动清掉残留状态锁（`killScreen` 昏迷黑屏、半途 `_isWarping`、`fadeToBlack`、`globalFade`）；测试沙盒/带坐标切图时默认自动绕过节庆封路（如春 13 蛋蛋节 `""今天的节庆还在布置""`，并在返回 JSON 标记 `""isFestivalDay"": true`）；落地后核验目标地点（被结界改道标 `""redirected"": true`，传送未生效返回 `""ok"": false` 绝不假成功）；
   - `wait` 用于纯推进指定游戏帧数或等待切图渐隐结束（`--until-ready`）；
-  - 只改了 `.fx` 着色器、`.tmx` 地图或 `.png`/`.json` 时优先用 `reload-assets --project <ModDir>`，无需重启游戏！
-  - 会自动将工程内全部 `.fx` 重编为 `.mgfxo`、精准拷入当前活跃 `modsPath` 对应的模组目录，并在主线程自动调用模组 `ReloadShaders()` 或直接原地替换内存中的 `Effect` 实例！
-
-示例：
-  sdv-dev warp Town 45 71
-  sdv-dev warp Beach --skip-events
-  sdv-dev reload-assets --project d:\myProject\MyShaderMod
-  sdv-dev reload-assets --project d:\myProject\CoralMod --assets Maps/CoralBay");
+  - 只改了 `.fx` 着色器、`.tmx` 地图或 `.png`/`.json` 时优先用 `reload-assets --project <ModDir>`，无需重启游戏！");
                     break;
 
                 case "eval":
@@ -2859,12 +2968,12 @@ OPTIONS:
                 case "logs":
                     Console.WriteLine(@"# sdv-dev 实机生命周期、窗口前后台/无控制台控制、模组隔离 (--isolated) 与热重启
 
-启动、窗口模式与热迭代：
+启动、宿主沙盒保活 (`--hold`)、窗口模式与热迭代：
   sdv-dev live                                                         无锁只读查看进程、窗口可见性与实时加载进度（即使 150s+ 大包 restart 期间也秒返 `state`/`elapsedSec` 与最新日志！）
-  sdv-dev start --isolated [--project <dir>] [--extra-mods Id1,Id2] [--no-console] [--background] [--no-focus] --test-world
-      - 默认显示前台游戏窗口；加 `--no-console` 则**只显示星露谷游戏画面窗口、不弹 SMAPI 黑色控制台窗口**！
-      - `--extra-mods` 可免改 `sdv-project.json` 临时在隔离沙盒挂载 SVE/RSV 等大型拓展（也支持不进 Git 的 `sdv-project.local.json`）；
-      - 加 `--background` 则连游戏画面也移至屏幕外无打扰隐藏运行（满分辨率 60FPS 照常截图）。
+  sdv-dev start --isolated [--project <dir>] [--extra-mods Id1,Id2] [--no-console] [--background] [--hold] [--idle-timeout 25] --test-world
+      - 在会回收子进程的 AI 沙盒终端中，推荐以宿主 `IsDaemon: true` 执行 `sdv-dev start ... --hold`（就绪后立即刷出 JSON 并驻留维持 Job Object 不断连，支持 `sdv-dev stop` 随时关闭；`--background` 模式默认 25 分钟无操作自动超时自退防僵尸进程！）；
+      - 加 `--no-console` **只显示星露谷游戏画面窗口、不弹 SMAPI 黑色控制台窗口**；加 `--background` 则移至屏幕外隐藏运行；
+      - `--extra-mods` 可免改 `sdv-project.json` 临时挂载 SVE/RSV 等拓展模组。
   sdv-dev window [--show | --background] [--no-console | --show-console] [--focus]
       无需重启游戏，运行中 10ms 秒切前后台窗口显示，或单独隐藏/恢复 SMAPI 黑色控制台窗口！
   sdv-dev restart --project <dir> [--isolated | --full-mods] [--extra-mods Id1,Id2] [--no-console] [--same-desktop | --background] --test-world
@@ -3066,22 +3175,27 @@ OPTIONS:
                 case "harmony":
                 case "harmony-inspect":
                 case "profile":
-                    Console.WriteLine(@"# sdv-dev asset / harmony / profile — 实机资产追踪、Transpiler 实时 IL 透视与帧耗时采样
+                case "bench":
+                case "fps":
+                    Console.WriteLine(@"# sdv-dev bench / profile / asset / harmony — 原生帧率与渲染耗时压测、热点采样、资产追踪与 IL 透视
 
 用法：
-  sdv-dev asset <TargetAsset> [--key <EntryKeyOrKeyword>] [--export <out.json|out.png>] [--cp-trace] [-n 10]
-      读取实机经 Content Patcher / C# `AssetRequested` 合并后的最终运行时数据表、地图信息或合成贴图；
-      加 `--cp-trace` 自动联动官方 Content Patcher `patch summary asset ""<Target>""` 输出完整补丁生效/未激活原因！
-  sdv-dev harmony [<TypeOrMethodKeyword>] [--mod <OwnerUniqueID>] [--il] [-n 40]
-      实时列出 `0Harmony` 已挂载的全部补丁方法、所属模组、Prefix/Postfix/Transpiler/Finalizer 优先级；
-      加 `--il` 直接调用 `PatchProcessor.GetCurrentInstructions` 导出打完所有 Transpiler 后的最终 IL 指令流，并按执行步进自动标注每条新增指令的归属模组！
+  sdv-dev bench [--ticks 300 | --seconds 5] [--walk-dir right|left|up|down|circle] [--zoom 1.05] [--godmode]
+      在游戏进程内直接采样 `Game1._draw`（含全屏后处理 Shader）与 `Game1._update` 精确微秒耗时，不受外部管道通信延迟干扰：
+      - 直接输出 `{ avgFps, onePercentLowFps, frameMs, p99FrameMs, drawMs, p99DrawMs, updateMs, gcGen0, allocMbPerSec, zoom, screenSize, viewportSize }`；
+      - 传 `--zoom` 时自动安全重建 `@Game1.screen` 缓冲并在压测结束后自动还原原缩放；传 `--walk-dir` 时自动挂无敌边走边测卷轴渲染帧率！
   sdv-dev profile [--seconds 5] [--top 12]
-      按需动态注入临时计时探针（采样完立即 `UnpatchAll`，平时 0 开销）：输出平均帧耗时、1% Low 帧率、GC 分配速率 (MB/s)，以及耗时最高的 Top N SMAPI 事件回调与 Harmony 补丁方法！
+      按需动态注入临时计时探针（采样完立即 `UnpatchAll`，平时 0 开销）：输出耗时最高的 Top N SMAPI 事件回调与 Harmony 补丁方法！
+  sdv-dev asset <TargetAsset> [--key <EntryKeyOrKeyword>] [--export <out.json|out.png>] [--cp-trace] [-n 10]
+      读取实机经 Content Patcher / C# `AssetRequested` 合并后的最终运行时数据表、地图信息或合成贴图（`--cp-trace` 输出补丁生效链）。
+  sdv-dev harmony [<TypeOrMethodKeyword>] [--mod <OwnerUniqueID>] [--il] [-n 40]
+      实时列出 `0Harmony` 已挂载的全部补丁方法；加 `--il` 导出打完所有 Transpiler 后的最终 IL 指令流与模组归属！
 
 示例：
+  sdv-dev bench --ticks 300 --walk-dir right --zoom 1.05
+  sdv-dev profile --seconds 5 --top 10
   sdv-dev asset Data/Objects --key Wine --cp-trace
-  sdv-dev harmony ShopMenu.tryToPurchaseItem --il
-  sdv-dev profile --seconds 5 --top 10");
+  sdv-dev harmony ShopMenu.tryToPurchaseItem --il");
                     break;
 
                 case "interact":
@@ -3107,28 +3221,27 @@ OPTIONS:
                 case "event-play":
                 case "event":
                 case "world":
+                case "env":
+                case "weather":
                 case "mp":
                 case "multiplayer":
-                    Console.WriteLine(@"# sdv-dev event-play / world / mp — 剧情实时排演、确定性世界推进与分屏多端联调
+                    Console.WriteLine(@"# sdv-dev env / world / event-play / mp — 环境天气雷电控制、确定性世界推进、剧情排演与分屏联调
 
-1. 剧情事件实时沙盒 (`event-play`)：
-   sdv-dev event-play <Location> <EventId> [--keep-seen]        自动移除已读标记、切图并无视前置条件拉起原版/Mod 剧情
-   @'
-   continue / 64 15 / farmer 64 16 2 Abigail 64 14 2 / pause 300 / speak Abigail ""嗨，直接预览剧本不用重启！"" / end
-   '@ | sdv-dev event-play Town --stdin                         免改 JSON 实时排演原始 Event 脚本字符串！
-   sdv-dev event-play --status | --step | --skip                查看当前执行到第几条指令/演员坐标、单步推进对话或跳过卡死剧情
-
-2. 确定性世界控制、安全视野缩放与真实跨日管线 (`world`)：
-   sdv-dev world --time 1800 --weather rain --zoom 0.80         切换时间、天气与视野缩放（正规重建 Game1.screen 缓冲防 UV 接缝！）
+1. 环境、天气、季节与雷暴闪电定格 (`env` / `world`，同参数亦可直接挂在 `screenshot` 上！)：
+   sdv-dev env --weather sun|rain|storm|wind|snow|greenrain [--time 1930] [--season summer]
+   sdv-dev env --weather storm --time 2000 --flash 0.95         定格雷暴闪电高光瞬间（每帧自动维持 `flashAlpha` 不衰减，`--flash off` 关闭）
+   sdv-dev screenshot --at Town:28,67 --weather storm --time 2030 --flash 0.95 --out storm_flash.png
+   sdv-dev world --zoom 0.80                                    安全调整镜头缩放并同步重建 `@Game1.screen` 缓冲防右侧 UV 撕裂
    sdv-dev world --season fall --day 15 --money 50000 --refill
    sdv-dev world --friendship Abigail:1000 --add-item (O)74:5:4 --mail MyMod_Letter
-   sdv-dev world --advance-days 3 [--save]                      驱动真实的 `Game1.NewDay` 跨夜结算管线（触发作物生长/机器产出/信件投递/SMAPI DayStarted）
+   sdv-dev world --advance-days 3 [--save]                      驱动真实的 `Game1.NewDay` 跨夜结算管线
+
+2. 剧情事件实时沙盒 (`event-play`)：
+   sdv-dev event-play <Location> <EventId> [--keep-seen]        自动移除已读标记、切图并无视前置条件拉起原版/Mod 剧情
+   sdv-dev event-play --status | --step | --skip                查看当前指令/演员坐标、单步推进对话或跳过卡死剧情
 
 3. 本地分屏联机双端测试 (`mp` + `--screen`)：
-   sdv-dev mp status                                            查看所有分屏实例 (screen 0=host, 1..3=farmhand) 状态
-   sdv-dev mp add-farmhand                                      自动确保农场有联机小屋并在同进程内拉起本地分屏客机实例
-   sdv-dev mp remove-farmhand [--screen 1]
-   - `player`、`ui`、`ui-click`、`warp`、`eval`、`event-play`、`world` 均支持加 `--screen host|farmhand|0..3` 指定在主机或客机上下文执行！");
+   sdv-dev mp status / sdv-dev mp add-farmhand / sdv-dev mp remove-farmhand [--screen 1]");
                     break;
 
                 case "checkpoint":
@@ -3159,30 +3272,30 @@ OPTIONS:
         private static readonly HashSet<string> GlobalKnownOptions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "--ab", "--ab-compare", "--ab-toggle", "--action", "--add-item", "--advance-days", "--aim-tile", "--all-mods", "--allow-events", "--api-base", "--api-key", "--asm", "--asset", "--assets", "--at", "--author", "--auto-crop",
-            "--background", "--both", "--burst", "--button", "--cat", "--category", "--cell", "--changelog", "--changelog-file", "--clear", "--clear-key", "--click", "--close", "--code", "--code-b64", "--cold", "--config", "--context", "--cp", "--cp-trace", "--crop",
+            "--background", "--both", "--burst", "--button", "--bypass-festival", "--cat", "--category", "--cell", "--changelog", "--changelog-file", "--clear", "--clear-key", "--click", "--close", "--code", "--code-b64", "--cold", "--config", "--context", "--cp", "--cp-trace", "--crop",
             "--day", "--days", "--db", "--debug-overlay", "--debug", "--defines", "--deploy", "--description", "--docs-only", "--docs-out", "--drop-in", "--dropin", "--dry-run",
-            "--entry", "--export", "--extra-mods", "--facing-up", "--facing", "--file", "--file-id", "--file-name", "--focus", "--force", "--friendship", "--full-mods", "--full",
-            "--game-domain", "--game-path", "--gamepad", "--get", "--github", "--give", "--godmode", "--grep", "--grid", "--headless", "--heal", "--help", "--hide", "--hide-console", "--hold", "--hover", "--id", "--il", "--include-back", "--instructions", "--interval-ms", "--interval-ticks", "--invincible", "--isolated",
+            "--entry", "--export", "--extra-mods", "--facing-up", "--facing", "--file", "--file-id", "--file-name", "--flash", "--focus", "--force", "--friendship", "--full-mods", "--full",
+            "--game-domain", "--game-path", "--gamepad", "--get", "--github", "--give", "--godmode", "--grep", "--grid", "--headless", "--heal", "--help", "--hide", "--hide-console", "--hold", "--hover", "--id", "--idle-timeout", "--il", "--include-back", "--instructions", "--interval-ms", "--interval-ticks", "--invincible", "--isolated",
             "--json", "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key", "--key-status", "--keys", "--kind", "--layer", "--level", "--limit", "--lines", "--list-assets", "--list",
             "--mail", "--match", "--min-version", "--mod", "--mode", "--mods-path", "--money", "--move", "--ms", "--name", "--near", "--new-file", "--new-test-save", "--nexus-id",
-            "--no-archive", "--no-back", "--no-bbox", "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save", "--no-update-version", "--no-window", "--off", "--offline", "--optional",
+            "--no-archive", "--no-back", "--no-bbox", "--no-bypass-festival", "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save", "--no-update-version", "--no-window", "--off", "--offline", "--optional",
             "--out", "--output", "--pan", "--pan-test", "--place", "--power", "--prefab", "--preset", "--press", "--profile", "--project", "--rect", "--refill", "--reload-map",
             "--reset", "--reset-test-world", "--response", "--right-click", "--same-desktop", "--save", "--scale", "--screen", "--script-b64", "--script", "--scroll", "--search",
             "--season", "--seconds", "--set", "--set-key", "--settle-ticks", "--show", "--show-console", "--show-paths", "--single-target", "--size", "--skip-check", "--skip-events", "--skip", "--spec", "--speed", "--status", "--stdin", "--step",
             "--tail", "--tap", "--target", "--test-world", "--theme", "--ticks", "--tile-size", "--time", "--timeout", "--tool", "--top", "--tour", "--trace",
-            "--ui", "--ui-overlay", "--unpack", "--until-ready", "--use-tool", "--version", "--visible", "--weather", "--with-mods", "--xy", "--year", "--zip", "--zoom",
+            "--ui", "--ui-overlay", "--unpack", "--until-ready", "--use-tool", "--version", "--visible", "--walk", "--walk-dir", "--weather", "--with-mods", "--xy", "--year", "--zip", "--zoom",
             "-a", "-c", "-C", "-d", "-e", "-f", "-F", "-g", "-h", "-k", "-l", "-m", "-n", "-o", "-p", "-r", "-s", "-t", "-w", "-y", "-z", "-"
         };
 
         // 纯布尔开关集合（其余出现在 GlobalKnownOptions 中的选项均携带后置参数值，校验时需跳过其紧跟的值参数，防止 `--changelog "- Fixed..."` 或 `-c "-x"` 被误判为未知开关）
         private static readonly HashSet<string> GlobalPureBooleanFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "--all-mods", "--allow-events", "--auto-crop", "--background", "--both", "--clear", "--clear-key", "--close",
+            "--all-mods", "--allow-events", "--auto-crop", "--background", "--both", "--bypass-festival", "--clear", "--clear-key", "--close",
             "--cold", "--cp-trace", "--debug", "--debug-overlay", "--deploy", "--docs-only", "--dry-run", "--facing-up",
             "--focus", "--force", "--full", "--full-mods", "--godmode", "--grid", "--headless", "--heal", "--help", "-h",
             "--hide", "--hide-console", "--il", "--include-back", "--instructions", "--isolated", "--json",
             "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key-status",
-            "--list", "--list-assets", "--new-file", "--new-test-save", "--no-archive", "--no-back", "--no-bbox",
+            "--list", "--list-assets", "--new-file", "--new-test-save", "--no-archive", "--no-back", "--no-bbox", "--no-bypass-festival",
             "--no-console", "--no-focus", "--no-move", "--no-publicize", "--no-ref", "--no-reload-map", "--no-save",
             "--no-update-version", "--no-window", "--off", "--offline", "--optional", "--pan-test", "--refill",
             "--reload-map", "--reset", "--reset-test-world", "--same-desktop", "--save", "--show", "--show-console",
@@ -3190,8 +3303,34 @@ OPTIONS:
             "--step", "--test-world", "--trace", "--ui", "--ui-overlay", "--unpack", "--until-ready", "--visible"
         };
 
+        private static readonly Dictionary<string, string> SemanticOptionSynonyms = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["--only"] = "`--project <ModDir>` (with `--isolated`) or `--extra-mods <UniqueID>`",
+            ["--only-mod"] = "`--project <ModDir>` (with `--isolated`) or `--extra-mods <UniqueID>`",
+            ["--mods"] = "`--extra-mods <Id1,Id2>` or `--mods-path <Dir>`",
+            ["--extra-mod"] = "`--extra-mods`",
+            ["--with-mod"] = "`--extra-mods`",
+            ["--bg"] = "`--background`",
+            ["--fg"] = "`--visible` or `--show`",
+            ["--dir"] = "`--project`",
+            ["--mod-dir"] = "`--project`",
+            ["--path"] = "`--project` or `--out`",
+            ["--lightning"] = "`--flash <0..1>` (or `--weather storm`)",
+            ["--thunder"] = "`--weather storm` (and `--flash 0.95`)",
+            ["--god"] = "`--godmode` or `--invincible`",
+            ["--god-mode"] = "`--godmode` or `--invincible`",
+            ["--festival"] = "`--bypass-festival`",
+            ["--skip-festival"] = "`--bypass-festival`",
+            ["--ignore-festival"] = "`--bypass-festival`",
+            ["--buttons"] = "`--press` or `--hold`",
+            ["--btn"] = "`--press` or `--hold`",
+            ["--direction"] = "`--walk-dir`",
+            ["--dir-walk"] = "`--walk-dir`"
+        };
+
         private static void ValidateNoUnknownGlobalFlags(string cmd, string[] args)
         {
+            bool holdIsBooleanHere = cmd == "start" || cmd == "restart";
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
@@ -3201,10 +3340,16 @@ OPTIONS:
                 if (double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
                     continue;
                 if (!GlobalKnownOptions.Contains(a))
-                    throw new ArgumentException($"Unknown option `{a}` for `sdv-dev {cmd}`. Run `sdv-dev {cmd} --help` to view valid options.");
+                {
+                    string hint = BuildOptionSuggestionHint(a, GlobalKnownOptions);
+                    throw new ArgumentException($"Unknown option `{a}` for `sdv-dev {cmd}`.{hint} Run `sdv-dev {cmd} --help` to view valid options.");
+                }
+
+                bool isPureBool = GlobalPureBooleanFlags.Contains(a) ||
+                    (holdIsBooleanHere && a.Equals("--hold", StringComparison.OrdinalIgnoreCase));
 
                 // 若该选项携带参数值且下一个 token 不是已知长开关（如 `--changelog "- Fixed..."`），跳过其值 token
-                if (!GlobalPureBooleanFlags.Contains(a) && i + 1 < args.Length && !GlobalKnownOptions.Contains(args[i + 1]))
+                if (!isPureBool && i + 1 < args.Length && !GlobalKnownOptions.Contains(args[i + 1]))
                 {
                     i++;
                 }
@@ -3226,13 +3371,83 @@ OPTIONS:
                 if (double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
                     continue;
                 if (!allowed.Contains(a))
-                    throw new ArgumentException($"Option `{a}` is not supported by `sdv-dev {cmd}`. Run `sdv-dev {cmd} --help` to view valid options.");
+                {
+                    string hint = BuildOptionSuggestionHint(a, allowed);
+                    throw new ArgumentException($"Option `{a}` is not supported by `sdv-dev {cmd}`.{hint} Run `sdv-dev {cmd} --help` to view valid options.");
+                }
 
                 if (valSet.Contains(a) && i + 1 < args.Length && !allowed.Contains(args[i + 1]))
                 {
                     i++;
                 }
             }
+        }
+
+        private static string BuildOptionSuggestionHint(string unknownOpt, IEnumerable<string> candidates)
+        {
+            if (SemanticOptionSynonyms.TryGetValue(unknownOpt, out string? semantic))
+                return $" Did you mean {semantic}?";
+
+            string? fuzzy = FindBestCandidate(unknownOpt, candidates.Where(c => c.Length >= 3));
+            if (fuzzy != null)
+                return $" Did you mean `{fuzzy}`?";
+
+            return string.Empty;
+        }
+
+        private static string? FindBestCandidate(string input, IEnumerable<string> candidates)
+        {
+            string normIn = input.Trim().ToLowerInvariant().TrimStart('-');
+            if (normIn.Length == 0)
+                return null;
+
+            string? best = null;
+            int bestScore = int.MaxValue;
+
+            foreach (var cand in candidates)
+            {
+                string normCand = cand.Trim().ToLowerInvariant().TrimStart('-');
+                if (normCand.Length == 0)
+                    continue;
+
+                if (normCand.Contains(normIn, StringComparison.Ordinal) || normIn.Contains(normCand, StringComparison.Ordinal))
+                {
+                    int lenDiff = Math.Abs(normCand.Length - normIn.Length);
+                    if (lenDiff < bestScore)
+                    {
+                        bestScore = lenDiff;
+                        best = cand;
+                    }
+                    continue;
+                }
+
+                int dist = ComputeLevenshteinDistance(normIn, normCand);
+                int threshold = normIn.Length <= 4 ? 1 : (normIn.Length <= 7 ? 2 : 3);
+                if (dist <= threshold && dist < bestScore)
+                {
+                    bestScore = dist;
+                    best = cand;
+                }
+            }
+
+            return best;
+        }
+
+        private static int ComputeLevenshteinDistance(string a, string b)
+        {
+            int n = a.Length, m = b.Length;
+            int[,] dp = new int[n + 1, m + 1];
+            for (int i = 0; i <= n; i++) dp[i, 0] = i;
+            for (int j = 0; j <= m; j++) dp[0, j] = j;
+            for (int i = 1; i <= n; i++)
+            {
+                for (int j = 1; j <= m; j++)
+                {
+                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                    dp[i, j] = Math.Min(Math.Min(dp[i - 1, j] + 1, dp[i, j - 1] + 1), dp[i - 1, j - 1] + cost);
+                }
+            }
+            return dp[n, m];
         }
 
         private static bool HasFlag(string[] args, params string[] names) =>

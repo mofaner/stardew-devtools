@@ -25,6 +25,8 @@ namespace SdvKb.Build
         public string DeployedPath { get; set; } = string.Empty;
         public List<string> DeployedPaths { get; set; } = new List<string>();
         public List<string> CompiledShaders { get; set; } = new List<string>();
+        public List<string> LockedDeployFiles { get; set; } = new List<string>();
+        public string? DeployNote { get; set; }
         public string CompilerOutput { get; set; } = string.Empty;
     }
 
@@ -243,13 +245,25 @@ namespace System.Runtime.CompilerServices
                     return res;
                 }
 
-                File.Move(stagingDll, outDll, overwrite: true);
+                MoveFileLockTolerant(stagingDll, outDll, out bool outDllWasLocked, out bool outDllBlocked);
                 if (File.Exists(stagingPdb))
-                    File.Move(stagingPdb, outPdb, overwrite: true);
+                {
+                    MoveFileLockTolerant(stagingPdb, outPdb, out _, out _);
+                }
 
                 res.Success = true;
                 res.CompilerOutput = diagSb.ToString().TrimEnd();
                 res.OutputDllPath = outDll;
+                if (outDllBlocked)
+                {
+                    res.LockedDeployFiles.Add(outDll);
+                    res.DeployNote = "Output DLL is locked by running SMAPI process; use `sdv-dev restart --project <ModDir>` for lock-free hot swap.";
+                }
+                else if (outDllWasLocked)
+                {
+                    res.DeployNote = "Output DLL replaced via lock-safe rename while game is running; C# changes take effect after `sdv-dev restart`.";
+                }
+
                 if (deploy)
                 {
                     ExecuteMultiRootDeploy(fullModDir, res, effectiveModsRoot, additionalDeployRoots);
@@ -293,8 +307,16 @@ namespace System.Runtime.CompilerServices
 
             foreach (var root in roots)
             {
-                string deployed = DeployModFolderToModsRoot(fullModDir, root, res.UniqueId);
+                string deployed = DeployModFolderToModsRoot(fullModDir, root, res.UniqueId, res.LockedDeployFiles, out bool sawLiveLock);
                 res.DeployedPaths.Add(deployed);
+                if (res.LockedDeployFiles.Count > 0)
+                {
+                    res.DeployNote = $"Target binary locked by running SMAPI process ({res.LockedDeployFiles.Count} file(s) deferred). Run `sdv-dev restart --project \"{fullModDir}\"` for lock-free hot swap.";
+                }
+                else if (sawLiveLock && string.IsNullOrEmpty(res.DeployNote))
+                {
+                    res.DeployNote = "Deployed via lock-safe rename while SMAPI is running; C# assembly changes take effect on next `sdv-dev restart`.";
+                }
             }
 
             res.DeployedPath = res.DeployedPaths.FirstOrDefault() ?? string.Empty;
@@ -911,6 +933,17 @@ namespace SdvEvalDynamic
         /// </summary>
         public static string DeployModFolderToModsRoot(string sourceModDir, string modsRoot, string fallbackFolderName)
         {
+            return DeployModFolderToModsRoot(sourceModDir, modsRoot, fallbackFolderName, null, out _);
+        }
+
+        public static string DeployModFolderToModsRoot(
+            string sourceModDir,
+            string modsRoot,
+            string fallbackFolderName,
+            List<string>? lockedFilesOut,
+            out bool sawLiveLockedRename)
+        {
+            sawLiveLockedRename = false;
             Directory.CreateDirectory(modsRoot);
 
             string targetDir = ResolveExistingOrDefaultTargetModDir(sourceModDir, modsRoot, fallbackFolderName);
@@ -921,7 +954,7 @@ namespace SdvEvalDynamic
             CleanupUnlockedOldBinaries(targetDir);
             PruneDeletedFilesInTarget(sourceModDir, targetDir);
             string resolvedProjectVer = ResolveProjectSemVerFromCsproj(sourceModDir);
-            CopyModTreeLockTolerant(sourceModDir, targetDir, skipBinaries: false, resolvedProjectVer: resolvedProjectVer);
+            CopyModTreeLockTolerant(sourceModDir, targetDir, skipBinaries: false, resolvedProjectVer: resolvedProjectVer, lockedFilesOut: lockedFilesOut, ref sawLiveLockedRename);
             return targetDir;
         }
 
@@ -935,7 +968,8 @@ namespace SdvEvalDynamic
                 Directory.CreateDirectory(targetDir);
                 CleanupUnlockedOldBinaries(targetDir);
                 string resolvedProjectVer = ResolveProjectSemVerFromCsproj(sourceModDir);
-                CopyModTreeLockTolerant(sourceModDir, targetDir, skipBinaries: true, resolvedProjectVer: resolvedProjectVer);
+                bool dummyLocked = false;
+                CopyModTreeLockTolerant(sourceModDir, targetDir, skipBinaries: true, resolvedProjectVer: resolvedProjectVer, lockedFilesOut: null, ref dummyLocked);
             }
             return targetDir;
         }
@@ -1010,7 +1044,9 @@ namespace SdvEvalDynamic
             if (string.IsNullOrWhiteSpace(folderName) || folderName.Equals("src", StringComparison.OrdinalIgnoreCase))
                 folderName = Regex.Replace(fallbackFolderName, @"[^a-zA-Z0-9._\- ]+", "_");
 
-            // 优先在目标 modsRoot（尤其是 `isolated-mods`，其目录名可能是 UniqueID 清洗后的名字而非源码文件夹名）中按 manifest.json UniqueID 精确对齐！
+            // 优先在目标 modsRoot 中按 manifest.json UniqueID 精确对齐。
+            // 【性能防卡死关键优化】：严禁对拥有 SVE/RSV 等数万张 PNG/TMX 的 `Mods\` 目录跑 `SearchOption.AllDirectories`！
+            // 只扫描顶层与第二层模组包目录（跳过 `assets`/`i18n`/`.` 目录），耗时从几十秒降至 < 2ms。
             string manifestSrc = Path.Combine(sourceModDir, "manifest.json");
             if (File.Exists(manifestSrc) && Directory.Exists(modsRoot))
             {
@@ -1020,7 +1056,7 @@ namespace SdvEvalDynamic
                     string? uid = GetProp(doc.RootElement, "UniqueID");
                     if (!string.IsNullOrWhiteSpace(uid))
                     {
-                        foreach (var mf in Directory.GetFiles(modsRoot, "manifest.json", SearchOption.AllDirectories))
+                        foreach (var mf in EnumerateShallowModManifests(modsRoot))
                         {
                             try
                             {
@@ -1036,6 +1072,47 @@ namespace SdvEvalDynamic
             }
 
             return Path.Combine(modsRoot, folderName);
+        }
+
+        private static IEnumerable<string> EnumerateShallowModManifests(string modsRoot)
+        {
+            string[] level1;
+            try { level1 = Directory.GetDirectories(modsRoot); }
+            catch { yield break; }
+
+            foreach (var d1 in level1)
+            {
+                string n1 = Path.GetFileName(d1);
+                if (n1.StartsWith(".", StringComparison.Ordinal))
+                    continue;
+
+                string mf1 = Path.Combine(d1, "manifest.json");
+                if (File.Exists(mf1))
+                {
+                    yield return mf1;
+                    continue;
+                }
+
+                // 兼容整合包分组子目录（如 `Stardew Valley Expanded/[CP] Stardew Valley Expanded/manifest.json`）
+                string[] level2;
+                try { level2 = Directory.GetDirectories(d1); }
+                catch { continue; }
+
+                foreach (var d2 in level2)
+                {
+                    string n2 = Path.GetFileName(d2);
+                    if (n2.StartsWith(".", StringComparison.Ordinal) ||
+                        n2.Equals("assets", StringComparison.OrdinalIgnoreCase) ||
+                        n2.Equals("i18n", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string mf2 = Path.Combine(d2, "manifest.json");
+                    if (File.Exists(mf2))
+                        yield return mf2;
+                }
+            }
         }
 
         private static void CleanupUnlockedOldBinaries(string targetDir)
@@ -1085,7 +1162,13 @@ namespace SdvEvalDynamic
             }
         }
 
-        private static void CopyModTreeLockTolerant(string srcDir, string dstDir, bool skipBinaries, string? resolvedProjectVer = null)
+        private static void CopyModTreeLockTolerant(
+            string srcDir,
+            string dstDir,
+            bool skipBinaries,
+            string? resolvedProjectVer,
+            List<string>? lockedFilesOut,
+            ref bool sawLiveLockedRename)
         {
             Directory.CreateDirectory(dstDir);
 
@@ -1121,7 +1204,11 @@ namespace SdvEvalDynamic
                         continue;
                     }
                 }
-                CopySingleFileWithLockedRenameFallback(file, dstPath);
+                CopySingleFileWithLockedRenameFallback(file, dstPath, out bool renamedLocked, out bool blockedLocked);
+                if (renamedLocked)
+                    sawLiveLockedRename = true;
+                if (blockedLocked)
+                    lockedFilesOut?.Add(dstPath);
             }
 
             foreach (var sub in Directory.GetDirectories(srcDir))
@@ -1140,12 +1227,42 @@ namespace SdvEvalDynamic
                 {
                     continue;
                 }
-                CopyModTreeLockTolerant(sub, Path.Combine(dstDir, name), skipBinaries, resolvedProjectVer);
+                CopyModTreeLockTolerant(sub, Path.Combine(dstDir, name), skipBinaries, resolvedProjectVer, lockedFilesOut, ref sawLiveLockedRename);
             }
         }
 
-        private static void CopySingleFileWithLockedRenameFallback(string srcFile, string dstFile)
+        private static void MoveFileLockTolerant(string srcFile, string dstFile, out bool renamedLocked, out bool blockedByLock)
         {
+            renamedLocked = false;
+            blockedByLock = false;
+            try
+            {
+                File.Move(srcFile, dstFile, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                if (!File.Exists(dstFile))
+                    throw;
+
+                string suffix = $"{Environment.TickCount64}_{Guid.NewGuid().ToString("N").Substring(0, 6)}";
+                string backupLocked = $"{dstFile}.old_locked_{suffix}";
+                try
+                {
+                    File.Move(dstFile, backupLocked);
+                    File.Move(srcFile, dstFile, overwrite: true);
+                    renamedLocked = true;
+                }
+                catch (Exception ex2) when (ex2 is IOException || ex2 is UnauthorizedAccessException)
+                {
+                    blockedByLock = true;
+                }
+            }
+        }
+
+        private static void CopySingleFileWithLockedRenameFallback(string srcFile, string dstFile, out bool renamedLocked, out bool blockedByLock)
+        {
+            renamedLocked = false;
+            blockedByLock = false;
             try
             {
                 File.Copy(srcFile, dstFile, overwrite: true);
@@ -1155,11 +1272,20 @@ namespace SdvEvalDynamic
                 if (!File.Exists(dstFile))
                     throw;
 
-                // 目标文件正被运行中的游戏进程映射占用：在同目录改名为 `.old_locked_<ticks>` 腾出路径后再写入新文件
-                string backupLocked = $"{dstFile}.old_locked_{Environment.TickCount64}";
-                try { if (File.Exists(backupLocked)) File.Delete(backupLocked); } catch { }
-                File.Move(dstFile, backupLocked);
-                File.Copy(srcFile, dstFile, overwrite: true);
+                // 目标文件正被运行中的游戏进程映射占用：尝试同目录改名为 `.old_locked_<suffix>` 腾出路径后再写入新文件；
+                // 若被安全软件或独占句柄完全锁死，绝不阻塞等待，立即标记为 blockedByLock 提示使用 `sdv-dev restart`！
+                string suffix = $"{Environment.TickCount64}_{Guid.NewGuid().ToString("N").Substring(0, 6)}";
+                string backupLocked = $"{dstFile}.old_locked_{suffix}";
+                try
+                {
+                    File.Move(dstFile, backupLocked);
+                    File.Copy(srcFile, dstFile, overwrite: true);
+                    renamedLocked = true;
+                }
+                catch (Exception ex2) when (ex2 is IOException || ex2 is UnauthorizedAccessException)
+                {
+                    blockedByLock = true;
+                }
             }
         }
 

@@ -131,6 +131,13 @@ namespace SdvKb.Validation
                 }
             }
 
+            // 跨文件（含 partial class 多文件拆分）构建本工程方法级 SetRenderTarget 还原覆盖图：
+            // 【当初为什么要升级为跨文件 Call-Graph 检查】：
+            // 大型光影模组常把外层 `ExecuteHlslPostProcessing`（含完整 `try { ... } finally { gd.SetRenderTargets(prevTargets); }`）
+            // 与内部的私有 Pass 方法（如 `RenderBloomPass`、`RenderShadowPass`）拆在不同 `partial` `.cs` 文件里；
+            // 旧版只看单文件 `CompilationUnitSyntax`，导致子文件里的私有方法被误报 5 次未还原警告。
+            var restoringOrWrappedMethods = ComputeCrossFileRenderTargetProtectedMethods(parsedFiles);
+
             // 第二遍：逐文件逐方法执行 3 类渲染规则检查
             foreach (var (rel, _, cu, fileText) in parsedFiles)
             {
@@ -162,8 +169,8 @@ namespace SdvKb.Validation
                         CheckPerFrameGpuAllocations(method, rel, mName, issues);
                     }
 
-                    // 规则 3a：离屏 GraphicsDevice.SetRenderTarget(...) 未在同方法或 finally 中还原
-                    CheckUnrestoredRenderTarget(method, cu, rel, mName, issues);
+                    // 规则 3a：离屏 GraphicsDevice.SetRenderTarget(...) 未在同方法、辅助方法或跨文件外层调用方 finally 中还原
+                    CheckUnrestoredRenderTarget(method, cu, rel, mName, restoringOrWrappedMethods, issues);
 
                     // 规则 3b：非预乘 `new Color(r, g, b, alpha)` 搭配默认预乘 AlphaBlend 泛白警告
                     if (!fileMentionsNonPremultiplied && !projectUsesNonPremultiplied)
@@ -340,11 +347,120 @@ namespace SdvKb.Validation
             return false;
         }
 
+        private static HashSet<string> ComputeCrossFileRenderTargetProtectedMethods(
+            List<(string RelPath, SyntaxTree Tree, CompilationUnitSyntax Root, string RawText)> parsedFiles)
+        {
+            var directRestorers = new HashSet<string>(StringComparer.Ordinal);
+            var calleesByMethod = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+            foreach (var (_, _, cu, _) in parsedFiles)
+            {
+                foreach (var m in cu.DescendantNodes().OfType<MethodDeclarationSyntax>())
+                {
+                    if (m.Body == null && m.ExpressionBody == null)
+                        continue;
+
+                    string name = m.Identifier.ValueText;
+                    if (!calleesByMethod.TryGetValue(name, out var callees))
+                    {
+                        callees = new HashSet<string>(StringComparer.Ordinal);
+                        calleesByMethod[name] = callees;
+                    }
+
+                    foreach (var inv in m.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                    {
+                        if (IsRenderTargetRestoreInvocation(inv))
+                        {
+                            directRestorers.Add(name);
+                        }
+
+                        string? calledName = TryExtractInvokedMethodName(inv);
+                        if (!string.IsNullOrEmpty(calledName) && calledName != name)
+                            callees.Add(calledName!);
+                    }
+                }
+            }
+
+            // 1. 向下传递（最多 2 跳）：若方法调用了专门负责还原 RT 的辅助函数（如 `RestoreRenderTargets()`），则该方法自身视为已还原
+            var effectiveRestorers = new HashSet<string>(directRestorers, StringComparer.Ordinal);
+            for (int pass = 0; pass < 2; pass++)
+            {
+                foreach (var kv in calleesByMethod)
+                {
+                    if (kv.Value.Any(c => effectiveRestorers.Contains(c)))
+                        effectiveRestorers.Add(kv.Key);
+                }
+            }
+
+            // 2. 向上包裹保护传递（最多 3 跳）：若外层调度方法自身还原了 RenderTarget（如 `try { PassA(); PassB(); } finally { gd.SetRenderTargets(prev); }`），
+            //    则其内部调用的所有跨文件/partial 子步骤方法均处于受保护的离屏生命周期内，不应重复报警！
+            var protectedByCaller = new HashSet<string>(effectiveRestorers, StringComparer.Ordinal);
+            var frontier = new HashSet<string>(effectiveRestorers, StringComparer.Ordinal);
+            for (int depth = 0; depth < 3 && frontier.Count > 0; depth++)
+            {
+                var nextFrontier = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var caller in frontier)
+                {
+                    if (!calleesByMethod.TryGetValue(caller, out var callees))
+                        continue;
+                    foreach (var callee in callees)
+                    {
+                        if (protectedByCaller.Add(callee))
+                            nextFrontier.Add(callee);
+                    }
+                }
+                frontier = nextFrontier;
+            }
+
+            return protectedByCaller;
+        }
+
+        private static bool IsRenderTargetRestoreInvocation(InvocationExpressionSyntax inv)
+        {
+            if (inv.Expression is not MemberAccessExpressionSyntax ma)
+                return false;
+
+            string name = ma.Name.Identifier.ValueText;
+            if (name == "SetRenderTargets")
+                return true;
+
+            if (name == "SetRenderTarget")
+            {
+                var args = inv.ArgumentList.Arguments;
+                if (args.Count == 1 && args[0].Expression.IsKind(SyntaxKind.NullLiteralExpression))
+                    return true;
+                if (args.Count >= 1)
+                {
+                    string argText = args[0].Expression.ToString();
+                    if (argText.IndexOf("prev", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        argText.IndexOf("orig", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        argText.IndexOf("old", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        argText.IndexOf("screen", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static string? TryExtractInvokedMethodName(InvocationExpressionSyntax inv)
+        {
+            return inv.Expression switch
+            {
+                IdentifierNameSyntax id => id.Identifier.ValueText,
+                MemberAccessExpressionSyntax ma => ma.Name.Identifier.ValueText,
+                MemberBindingExpressionSyntax mb => mb.Name.Identifier.ValueText,
+                _ => null
+            };
+        }
+
         private static void CheckUnrestoredRenderTarget(
             MethodDeclarationSyntax method,
             CompilationUnitSyntax cu,
             string relFile,
             string memberLabel,
+            HashSet<string> crossFileProtectedMethods,
             List<ValidationIssue> issues)
         {
             InvocationExpressionSyntax? customSetCall = null;
@@ -352,60 +468,27 @@ namespace SdvKb.Validation
 
             foreach (var inv in method.DescendantNodes().OfType<InvocationExpressionSyntax>())
             {
-                if (inv.Expression is not MemberAccessExpressionSyntax ma)
-                    continue;
-
-                string name = ma.Name.Identifier.ValueText;
-                if (name == "SetRenderTargets")
+                if (IsRenderTargetRestoreInvocation(inv))
                 {
                     hasRestoreInMethod = true;
                 }
-                else if (name == "SetRenderTarget")
+                else if (inv.Expression is MemberAccessExpressionSyntax ma &&
+                         ma.Name.Identifier.ValueText == "SetRenderTarget" &&
+                         inv.ArgumentList.Arguments.Count >= 1)
                 {
-                    var args = inv.ArgumentList.Arguments;
-                    if (args.Count == 1 && args[0].Expression.IsKind(SyntaxKind.NullLiteralExpression))
-                    {
-                        hasRestoreInMethod = true;
-                    }
-                    else if (args.Count >= 1)
-                    {
-                        // 如果参数名本身就是 prev / old / original / backBuffer，也视为还原调用
-                        string argText = args[0].Expression.ToString();
-                        if (argText.IndexOf("prev", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            argText.IndexOf("orig", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            argText.IndexOf("old", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            argText.IndexOf("screen", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            hasRestoreInMethod = true;
-                        }
-                        else
-                        {
-                            customSetCall ??= inv;
-                        }
-                    }
+                    customSetCall ??= inv;
                 }
             }
 
-            if (customSetCall != null && !hasRestoreInMethod)
+            if (customSetCall != null && !hasRestoreInMethod && !crossFileProtectedMethods.Contains(memberLabel))
             {
-                // 若文件内其他辅助方法（如 EndOffscreenPass / RestoreRenderTarget）里有 SetRenderTarget(null)/SetRenderTargets，检查当前方法是否调用了辅助方法
-                bool fileHasHelperRestore = cu.DescendantNodes().OfType<InvocationExpressionSyntax>().Any(i =>
-                    i.Expression is MemberAccessExpressionSyntax m &&
-                    (m.Name.Identifier.ValueText == "SetRenderTargets" ||
-                     (m.Name.Identifier.ValueText == "SetRenderTarget" &&
-                      i.ArgumentList.Arguments.Count == 1 &&
-                      i.ArgumentList.Arguments[0].Expression.IsKind(SyntaxKind.NullLiteralExpression))));
-
-                if (!fileHasHelperRestore)
+                int line = GetLineNumber(customSetCall);
+                issues.Add(new ValidationIssue
                 {
-                    int line = GetLineNumber(customSetCall);
-                    issues.Add(new ValidationIssue
-                    {
-                        Severity = "WARN",
-                        File = $"{relFile}:{line}",
-                        Message = $"Offscreen `SetRenderTarget` state leak risk in `{memberLabel}`: `SetRenderTarget(...)` was called without restoring previous targets (`var prev = gd.GetRenderTargets(); try {{ ... }} finally {{ gd.SetRenderTargets(prev); }}`)."
-                    });
-                }
+                    Severity = "WARN",
+                    File = $"{relFile}:{line}",
+                    Message = $"Offscreen `SetRenderTarget` state leak risk in `{memberLabel}`: `SetRenderTarget(...)` was called without restoring previous targets (`var prev = gd.GetRenderTargets(); try {{ ... }} finally {{ gd.SetRenderTargets(prev); }}`)."
+                });
             }
         }
 
