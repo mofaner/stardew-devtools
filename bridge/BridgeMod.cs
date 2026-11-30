@@ -111,8 +111,7 @@ namespace SdvDevBridge
 
         private static Assembly? OnResolving(AssemblyLoadContext context, AssemblyName name)
         {
-            return AppDomain.CurrentDomain.GetAssemblies()
-                .FirstOrDefault(a => !a.IsDynamic && string.Equals(a.GetName().Name, name.Name, StringComparison.OrdinalIgnoreCase));
+            return ModEntry.ResolveLatestActiveAssembly(name.Name);
         }
     }
 
@@ -926,6 +925,10 @@ namespace SdvDevBridge
                 case "reload_mod":
                 case "reload_assets":
                     return HandleReloadAssets(req);
+                case "hot_reload_probe":
+                    return HandleHotReloadProbe(req);
+                case "hot_reload_csharp":
+                    return HandleHotReloadCSharp(req);
                 case "warp":
                     return HandleWarp(req, tcs);
                 case "screenshot":

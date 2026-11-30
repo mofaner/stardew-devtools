@@ -84,7 +84,7 @@ namespace SdvKb.Build
             "ucrtbase.dll"
         };
 
-        private const string IgnoresAccessChecksSource = @"
+        internal const string IgnoresAccessChecksSource = @"
 using System.Runtime.CompilerServices;
 [assembly: IgnoresAccessChecksTo(""Stardew Valley"")]
 [assembly: IgnoresAccessChecksTo(""StardewValley.GameData"")]
@@ -219,7 +219,8 @@ namespace System.Runtime.CompilerServices
                     extraReferences: extraRefPaths,
                     publicize: publicize,
                     outXmlDocPath: null,
-                    csprojSettings: csprojOpts);
+                    csprojSettings: csprojOpts,
+                    assemblyNameOverride: Path.GetFileNameWithoutExtension(outDll));
 
                 if (!ok)
                 {
@@ -245,6 +246,7 @@ namespace System.Runtime.CompilerServices
                     return res;
                 }
 
+                byte[] compiledPeBytes = File.ReadAllBytes(stagingDll);
                 MoveFileLockTolerant(stagingDll, outDll, out bool outDllWasLocked, out bool outDllBlocked);
                 if (File.Exists(stagingPdb))
                 {
@@ -254,14 +256,27 @@ namespace System.Runtime.CompilerServices
                 res.Success = true;
                 res.CompilerOutput = diagSb.ToString().TrimEnd();
                 res.OutputDllPath = outDll;
+
+                // 保存当前编译产物的 MVID + 函数级 AST 基线快照与参考镜像，使后续 `sdv-dev reload --project <ModDir>` 可精确识别“仅改函数体”并走 0.15s Tier-1 原地热补丁！
+                try
+                {
+                    CSharpHotReloadCompiler.SaveBaselineSnapshot(
+                        fullModDir,
+                        res.UniqueId,
+                        Path.GetFileNameWithoutExtension(entryDll!),
+                        compiledPeBytes,
+                        csFiles,
+                        csprojOpts);
+                }
+                catch { }
                 if (outDllBlocked)
                 {
                     res.LockedDeployFiles.Add(outDll);
-                    res.DeployNote = "Output DLL is locked by running SMAPI process; use `sdv-dev restart --project <ModDir>` for lock-free hot swap.";
+                    res.DeployNote = "Output DLL is locked by running SMAPI process; use `sdv-dev reload --project <ModDir>` for zero-restart C# hot-reload (or `sdv-dev restart`).";
                 }
                 else if (outDllWasLocked)
                 {
-                    res.DeployNote = "Output DLL replaced via lock-safe rename while game is running; C# changes take effect after `sdv-dev restart`.";
+                    res.DeployNote = "Output DLL replaced via lock-safe rename while game is running; run `sdv-dev reload --project <ModDir>` to hot-apply C# changes without restarting.";
                 }
 
                 if (deploy)
@@ -352,7 +367,7 @@ namespace System.Runtime.CompilerServices
             return false;
         }
 
-        private sealed class CsprojCompilerSettings
+        internal sealed class CsprojCompilerSettings
         {
             public HashSet<string> DefineConstants { get; } = new HashSet<string>(StringComparer.Ordinal);
             public List<string> RemovedCompilePatterns { get; } = new List<string>();
@@ -361,7 +376,7 @@ namespace System.Runtime.CompilerServices
             public List<string> ExtraGlobalUsingLines { get; } = new List<string>();
         }
 
-        private static CsprojCompilerSettings ParseOptionalCsprojSettings(string modDir)
+        internal static CsprojCompilerSettings ParseOptionalCsprojSettings(string modDir)
         {
             var settings = new CsprojCompilerSettings { AllowUnsafe = true };
             settings.DefineConstants.Add("TRACE");
@@ -431,7 +446,7 @@ namespace System.Runtime.CompilerServices
             return settings;
         }
 
-        private static bool IsExcludedByCsprojRemove(string relSlashPath, List<string> patterns)
+        internal static bool IsExcludedByCsprojRemove(string relSlashPath, List<string> patterns)
         {
             foreach (var pat in patterns)
             {
@@ -465,7 +480,8 @@ namespace System.Runtime.CompilerServices
             IEnumerable<string>? extraReferences,
             bool publicize = true,
             string? outXmlDocPath = null,
-            object? csprojSettings = null)
+            object? csprojSettings = null,
+            string? assemblyNameOverride = null)
         {
             var cfg = csprojSettings as CsprojCompilerSettings;
             var parseOpts = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Latest);
@@ -519,7 +535,9 @@ namespace System.Runtime.CompilerServices
             }
 
             var references = CollectReferencesInMemory(gamePath, includeLoadedMods, extraReferences, publicize);
-            string asmName = Path.GetFileNameWithoutExtension(outDllPath);
+            string asmName = !string.IsNullOrWhiteSpace(assemblyNameOverride)
+                ? assemblyNameOverride!
+                : Path.GetFileNameWithoutExtension(outDllPath);
 
             var (ok, peBytes, pdbBytes, xmlBytes, diagText) = EmitCompilationInMemory(
                 asmName,
@@ -576,7 +594,7 @@ namespace System.Runtime.CompilerServices
             return (true, peBytes, string.Empty, prepared);
         }
 
-        private static (bool Success, byte[]? PeBytes, byte[]? PdbBytes, byte[]? XmlBytes, string DiagnosticsText) EmitCompilationInMemory(
+        internal static (bool Success, byte[]? PeBytes, byte[]? PdbBytes, byte[]? XmlBytes, string DiagnosticsText) EmitCompilationInMemory(
             string assemblyName,
             IEnumerable<SyntaxTree> syntaxTrees,
             IEnumerable<MetadataReference> references,
@@ -729,7 +747,7 @@ namespace SdvEvalDynamic
 ";
         }
 
-        private static List<MetadataReference> CollectReferencesInMemory(
+        internal static List<MetadataReference> CollectReferencesInMemory(
             string gamePath,
             bool includeLoadedMods,
             IEnumerable<string>? extraReferences,
@@ -867,7 +885,7 @@ namespace SdvEvalDynamic
             }
         }
 
-        private static byte[] ReadBytesZeroLock(string path)
+        internal static byte[] ReadBytesZeroLock(string path)
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             byte[] buf = new byte[fs.Length];
@@ -881,7 +899,7 @@ namespace SdvEvalDynamic
             return buf;
         }
 
-        private static IEnumerable<string> FindLocalModDllReferences(string modDir, string outputDllPath)
+        internal static IEnumerable<string> FindLocalModDllReferences(string modDir, string outputDllPath)
         {
             string libDir = Path.Combine(modDir, "lib");
             if (!Directory.Exists(libDir))
@@ -1231,7 +1249,7 @@ namespace SdvEvalDynamic
             }
         }
 
-        private static void MoveFileLockTolerant(string srcFile, string dstFile, out bool renamedLocked, out bool blockedByLock)
+        internal static void MoveFileLockTolerant(string srcFile, string dstFile, out bool renamedLocked, out bool blockedByLock)
         {
             renamedLocked = false;
             blockedByLock = false;

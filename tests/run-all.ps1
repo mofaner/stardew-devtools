@@ -911,6 +911,149 @@ namespace CleanPartialShaderMod
     Pass-Step "v1.6.0 partial-class SetRenderTarget & DayStarted PerScreen false-positive fixes + fuzzy CLI option hints"
 
     # ------------------------------------------------------------------
+    # 6f. Two-Tier C# Hot-Reload Offline Compiler, AST Rewriter, Publicizer & Tier Routing (--dry-run)
+    # ------------------------------------------------------------------
+    # 1) Unchanged code vs baseline MVID -> Tier-1 with 0 patch bytes needed
+    $hrUnchanged = Invoke-SdvRaw @('reload', '--dry-run', '--project', $cleanPartialDir)
+    Assert-True ($hrUnchanged.Code -eq 0) "reload --dry-run unchanged succeeded: $($hrUnchanged.Text)"
+    $hrUnchangedObj = $hrUnchanged.Stdout | ConvertFrom-Json
+    Assert-True ($hrUnchangedObj.tier -eq 'patch' -and [int]$hrUnchangedObj.patchAssemblyBytes -eq 0) "Unchanged code matched baseline MVID with 0 patch bytes"
+
+    # 2) Partial-class method body edit + parameter rename (gd -> device) + private field _screenRt access + newly added helper with `out` param + object initializer!
+    $partSubEdited = @'
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using StardewValley;
+
+namespace CleanPartialShaderMod
+{
+    public partial class ModEntry
+    {
+        private bool ComputeClearColor(int boost, out Color chosen)
+        {
+            var box = new Rectangle { X = 0, Y = 0, Width = 256, Height = 256 };
+            chosen = (ScanLightsReadOnly() + boost + box.Width) > 0 ? Color.CornflowerBlue : Color.Black;
+            return true;
+        }
+
+        private void RenderBloomPass(GraphicsDevice device)
+        {
+            if (_screenRt.Value == null || _screenRt.Value.Width != 256)
+                _screenRt.Value = new RenderTarget2D(device, 256, 256);
+            device.SetRenderTarget(_screenRt.Value);
+            if (ComputeClearColor(4, out var c))
+                device.Clear(c);
+        }
+    }
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $cleanPartialDir "ModEntry.Bloom.cs"), $partSubEdited, [System.Text.UTF8Encoding]::new($false))
+    $hrTier1 = Invoke-SdvRaw @('reload', '--dry-run', '--project', $cleanPartialDir)
+    Assert-True ($hrTier1.Code -eq 0) "reload --dry-run Tier-1 partial-class rewrite compiled cleanly: $($hrTier1.Text)"
+    $hrTier1Obj = $hrTier1.Stdout | ConvertFrom-Json
+    Assert-True ($hrTier1Obj.tier -eq 'patch' -and [int]$hrTier1Obj.patchAssemblyBytes -gt 1024 -and $hrTier1Obj.patchedMethods.Count -eq 1) "Tier-1 compiled publicized micro-patch DLL ($($hrTier1Obj.patchAssemblyBytes) bytes) for RenderBloomPass"
+    Assert-Contains ($hrTier1Obj.addedHelpers -join ',') 'ModEntry.ComputeClearColor' "Tier-1 emitted newly added instance helper with out parameter as extension method"
+
+    # 3) Adding a new instance field: `--tier patch` must reject with reason, while `--tier auto` auto-escalates to `remount`!
+    $partSubStruct = $partSubEdited.Replace("public partial class ModEntry`n    {", "public partial class ModEntry`n    {`n        private float _bloomRadius = 2.5f;")
+    [System.IO.File]::WriteAllText((Join-Path $cleanPartialDir "ModEntry.Bloom.cs"), $partSubStruct, [System.Text.UTF8Encoding]::new($false))
+    $hrStrictPatch = Invoke-SdvRaw @('reload', '--dry-run', '--tier', 'patch', '--project', $cleanPartialDir)
+    Assert-True ($hrStrictPatch.Code -ne 0) "--tier patch rejected structural field addition"
+    Assert-Contains $hrStrictPatch.Text 'tier1_eligibility' "--tier patch reported tier1_eligibility stage"
+
+    $hrAutoRemount = Invoke-SdvRaw @('reload', '--dry-run', '--project', $cleanPartialDir)
+    Assert-True ($hrAutoRemount.Code -eq 0) "--tier auto escalated structural field addition to Tier-2 remount: $($hrAutoRemount.Text)"
+    $hrAutoRemountObj = $hrAutoRemount.Stdout | ConvertFrom-Json
+    Assert-True ($hrAutoRemountObj.tier -eq 'remount' -and $hrAutoRemountObj.mode -eq 'hot_remount_instance') "Auto-escalated to hot_remount_instance"
+
+    # 4) Real CLR + 0Harmony in-memory execution test of emitted Tier-1 Prefix (__instance, ref __result, __0, out __1, private field state preservation!)
+    $rtModContainer = Join-Path $workRoot "HotRuntimeExecTest"
+    $null = Invoke-SdvRaw @('new', 'csharp', '--name', 'HotExecProbe', '--author', 'Tester', '--out', $rtModContainer)
+    $rtModDir = Join-Path $rtModContainer "HotExecProbe"
+    $rtCsV1 = @'
+using StardewModdingAPI;
+namespace HotExecProbe
+{
+    public class CalcEngine
+    {
+        private int _secretState = 42;
+        public int Compute(int input, out string tag)
+        {
+            tag = "v1:" + _secretState;
+            return input + _secretState;
+        }
+    }
+    public class ModEntry : Mod { public override void Entry(IModHelper helper) { } }
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $rtModDir "ModEntry.cs"), $rtCsV1, [System.Text.UTF8Encoding]::new($false))
+    $null = Invoke-SdvRaw @('build', $rtModDir)
+    $rtBaseDll = Join-Path $rtModDir "HotExecProbe.dll"
+
+    # Edit method body + rename parameter `input -> value` + add private instance helper + mutate private `_secretState`!
+    $rtCsV2 = @'
+using StardewModdingAPI;
+namespace HotExecProbe
+{
+    public class CalcEngine
+    {
+        private int _secretState = 42;
+        private int MultiplySecret(int factor) => _secretState * factor;
+        public int Compute(int value, out string tag)
+        {
+            _secretState += 8;
+            tag = "v2_hot:" + _secretState;
+            return value + MultiplySecret(2);
+        }
+    }
+    public class ModEntry : Mod { public override void Entry(IModHelper helper) { } }
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $rtModDir "ModEntry.cs"), $rtCsV2, [System.Text.UTF8Encoding]::new($false))
+    $rtPatchDll = Join-Path $workRoot "HotExecProbe_Patch1.dll"
+    $rtDry = Invoke-SdvRaw @('reload', '--dry-run', '--project', $rtModDir, '--out', $rtPatchDll)
+    Assert-True ($rtDry.Code -eq 0 -and (Test-Path -LiteralPath $rtPatchDll)) "Emitted HotExecProbe Tier-1 patch DLL"
+    $rtDryObj = $rtDry.Stdout | ConvertFrom-Json
+
+    # Execute real 0Harmony Prefix detour inside an isolated .NET 6/8 child pwsh so assemblies unload immediately after!
+    $gamePathLine = ((Invoke-SdvRaw @('status')).Text -split "`r?`n" | Where-Object { $_ -match '^Game Path\s*:' } | Select-Object -First 1)
+    $resolvedGameDir = ($gamePathLine -replace '^Game Path\s*:\s*', '' -replace '\s*\(Exists:.*$', '').Trim()
+    $harmonyDllPath = Join-Path $resolvedGameDir 'smapi-internal\0Harmony.dll'
+    $patchContainerName = $rtDryObj.patchedMethods[0].PatchContainerTypeName
+    $prefixMethodName = $rtDryObj.patchedMethods[0].PrefixMethodName
+
+    $smapiDllPath = Join-Path $resolvedGameDir 'StardewModdingAPI.dll'
+    $execOut = & pwsh -NoProfile -Command "
+        `$null = [System.Reflection.Assembly]::LoadFrom('$smapiDllPath')
+        `$baseAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes('$rtBaseDll'))
+        [AppDomain]::CurrentDomain.add_AssemblyResolve({
+            param(`$sender, `$ev)
+            if (`$ev.Name -like 'HotExecProbe*') { return `$baseAsm }
+            return `$null
+        })
+        `$patchAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes('$rtPatchDll'))
+        `$calcType = `$baseAsm.GetType('HotExecProbe.CalcEngine', `$true)
+        `$inst = [System.Activator]::CreateInstance(`$calcType)
+        `$method = `$calcType.GetMethod('Compute')
+        `$args1 = [object[]]@(10, `$null)
+        `$v1 = `$method.Invoke(`$inst, `$args1)
+        `$prefix = `$patchAsm.GetType('$patchContainerName', `$true).GetMethod('$prefixMethodName')
+        `$pArgs = [object[]]@(`$inst, 0, 10, `$null)
+        `$runOrig = `$prefix.Invoke(`$null, `$pArgs)
+        `$v2 = `$pArgs[1]
+        `$tag2 = `$pArgs[3]
+        `$args3 = [object[]]@(10, `$null)
+        `$v3 = `$method.Invoke(`$inst, `$args3)
+        Write-Output (`"`$v1|`$(`$args1[1])|`$runOrig|`$v2|`$tag2|`$v3|`$(`$args3[1])`")
+    "
+    $execStr = ($execOut | Out-String).Trim()
+    # Before patch: 10 + 42 = 52 (tag='v1:42');
+    # Generated HotPrefix returns False (skip original), mutates private _secretState 42 -> 50 via IgnoresAccessChecksTo, sets __result=110 & out __1='v2_hot:50';
+    # Subsequent original call sees mutated _secretState=50 -> 10 + 50 = 60 (tag='v1:50')!
+    Assert-True ($execStr -eq '52|v1:42|False|110|v2_hot:50|60|v1:50') "Real CoreCLR IgnoresAccessChecksTo + Tier-1 HotPrefix mutated private instance state cleanly (got: $execStr)"
+    Pass-Step "Two-Tier C# hot-reload compiler, AST rewriter, auto-escalation, & CoreCLR live execution ($execStr)"
+
+    # ------------------------------------------------------------------
     # 7. Live End-to-End SMAPI Integration Suite (-IncludeLive)
     # ------------------------------------------------------------------
     if ($IncludeLive) {
@@ -1402,6 +1545,86 @@ namespace LiveProbeMod
         $zoomAfterBench = Invoke-SdvRaw @('eval', '-c', 'Math.Round(Game1.options.zoomLevel, 2)') | Select-Object -ExpandProperty Text | ConvertFrom-Json
         Assert-True ([Math]::Abs([double]$zoomAfterBench.result - 1.0) -lt 0.02) "bench restored zoomLevel back to 1.0 after completion (got $($zoomAfterBench.result))"
         Pass-Step "v1.6.0 festival warp bypass, env storm/flash pinning, pad LT+LeftStick combo, & native bench (FPS=$($benchRes.avgFps), drawMs=$($benchRes.drawMs))"
+
+        # 7h3. Two-Tier Zero-Restart C# Hot-Reload (`sdv-dev reload --project <ModDir>`):
+        #   - Tier 3 Safety Guard: syntax/compile error aborts cleanly without harming running game
+        #   - Tier 1 (`hot_patch_methods`): in-place method body + newly added helper + Harmony Postfix hot-patch with 100% open menu & static/instance state preservation!
+        #   - Tier 1 Round 2: consecutive method edit on same baseline MVID
+        #   - Tier 2 (`hot_remount_instance`): structural edit (new ModConfig property + new class + new DayStarted handler in Entry) auto-escalates to Collectible ALC remount without double-patching!
+        #   - Tier 1 on top of Tier 2: method edit on the newly remounted assembly!
+        $hotPidBefore = (Invoke-SdvRaw @('live') | Select-Object -ExpandProperty Text | ConvertFrom-Json).pid
+        $origModCsSnapshot = Get-Content -LiteralPath $modEntryPath -Raw
+
+        # (a) Tier 3 Safety Guard: broken C# syntax must abort at `csharp_compile` without touching the live game
+        [System.IO.File]::WriteAllText($modEntryPath, ($origModCsSnapshot + "`nTHIS_IS_A_SYNTAX_ERROR"), [System.Text.UTF8Encoding]::new($false))
+        $badReload = Invoke-SdvRaw @('reload', '--project', $liveModDir)
+        Assert-True ($badReload.Code -ne 0) "Broken C# hot-reload exited non-zero as expected"
+        Assert-Contains $badReload.Text '"stage": "csharp_compile"' "Safety guard aborted at csharp_compile before touching live game"
+        [System.IO.File]::WriteAllText($modEntryPath, $origModCsSnapshot, [System.Text.UTF8Encoding]::new($false))
+
+        # (b) Seed live state (`ChosenWellOption = 777` + open `TestNavMenu`) and verify baseline `ProbeTarget.ComputeBonus(10) == 25` (10 + transpiled 5 + Postfix 10)
+        $seedState = Invoke-SdvRaw @('eval', '-c', 'LiveProbeMod.ModEntry.ChosenWellOption = 777; LiveProbeMod.ModEntry.OpenCustomNavMenu(); return LiveProbeMod.ProbeTarget.ComputeBonus(10);') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([int]$seedState.result -eq 25) "Baseline ComputeBonus(10) == 25 before C# hot-reload (got $($seedState.result))"
+
+        # (c) Tier-1 Round 1: modify `ProbeTargetPatch.Postfix` (+10 -> +50 via a newly added private helper!) while TestNavMenu is open!
+        $tier1Cs1 = $origModCsSnapshot.Replace(
+            "__result += 10;",
+            "__result += HotHelperBonus();"
+        ).Replace(
+            "public static IEnumerable<CodeInstruction> Transpiler",
+            "private static int HotHelperBonus() => 50;`n`n        public static IEnumerable<CodeInstruction> Transpiler"
+        )
+        [System.IO.File]::WriteAllText($modEntryPath, $tier1Cs1, [System.Text.UTF8Encoding]::new($false))
+        $rTier1a = Invoke-SdvRaw @('reload', '--project', $liveModDir)
+        Assert-True ($rTier1a.Code -eq 0) "Tier-1 C# hot-reload round 1 succeeded: $($rTier1a.Text)"
+        $rTier1aObj = $rTier1a.Stdout | ConvertFrom-Json
+        Assert-True ($rTier1aObj.tier -eq 'patch' -and $rTier1aObj.mode -eq 'hot_patch_methods') "Selected Tier-1 in-place method hot-patch (`$($rTier1aObj.mode)`)"
+        $afterT1Check = Invoke-SdvRaw @('eval', '-c', 'new { bonus = LiveProbeMod.ProbeTarget.ComputeBonus(10), well = LiveProbeMod.ModEntry.ChosenWellOption, menu = Game1.activeClickableMenu?.GetType().Name }') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([int]$afterT1Check.result.bonus -eq 65) "Tier-1 immediately updated ComputeBonus(10) from 25 -> 65 (got $($afterT1Check.result.bonus))"
+        Assert-True ([int]$afterT1Check.result.well -eq 777 -and $afterT1Check.result.menu -eq 'TestNavMenu') "Tier-1 preserved ChosenWellOption==777 AND open TestNavMenu!"
+
+        # (d) Tier-1 Round 2: consecutive edit on the same baseline (+50 -> +100)
+        $tier1Cs2 = $tier1Cs1.Replace("private static int HotHelperBonus() => 50;", "private static int HotHelperBonus() => 100;")
+        [System.IO.File]::WriteAllText($modEntryPath, $tier1Cs2, [System.Text.UTF8Encoding]::new($false))
+        $rTier1b = Invoke-SdvRaw @('reload', '--project', $liveModDir)
+        Assert-True ($rTier1b.Code -eq 0) "Tier-1 C# hot-reload round 2 succeeded: $($rTier1b.Text)"
+        $bonusRound2 = Invoke-SdvRaw @('eval', '-c', 'LiveProbeMod.ProbeTarget.ComputeBonus(10)') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([int]$bonusRound2.result -eq 115) "Consecutive Tier-1 round 2 updated ComputeBonus(10) -> 115 without stacking old prefix (got $($bonusRound2.result))"
+
+        # (e) Tier-2 Auto-Escalation: add new `HotAddedGlow` config property + new `HotAddedSubsystem` class + new `DayStarted` wiring in `Entry()`!
+        $tier2Cs = $tier1Cs2.Replace(
+            "public float TintStrength { get; set; } = 0.2f;",
+            "public float TintStrength { get; set; } = 0.2f;`n        public float HotAddedGlow { get; set; } = 0.88f;"
+        ).Replace(
+            "public static class ProbeTarget",
+            "public static class HotAddedSubsystem { public static int ReplayedDays = 0; }`n`n    public static class ProbeTarget"
+        ).Replace(
+            "helper.Events.Display.RenderedWorld += OnRenderedWorld;",
+            "helper.Events.Display.RenderedWorld += OnRenderedWorld;`n            helper.Events.GameLoop.DayStarted += (_, _) => HotAddedSubsystem.ReplayedDays++;"
+        )
+        [System.IO.File]::WriteAllText($modEntryPath, $tier2Cs, [System.Text.UTF8Encoding]::new($false))
+        $rTier2 = Invoke-SdvRaw @('reload', '--project', $liveModDir)
+        Assert-True ($rTier2.Code -eq 0) "Tier-2 Collectible ALC remount succeeded: $($rTier2.Text)"
+        $rTier2Obj = $rTier2.Stdout | ConvertFrom-Json
+        Assert-True ($rTier2Obj.tier -eq 'remount' -and $rTier2Obj.mode -eq 'hot_remount_instance') "Structural change auto-escalated to Tier-2 remount (`$($rTier2Obj.mode)`)"
+        $cfgAfterT2 = Invoke-SdvRaw @('config', 'Tester.LiveProbeMod', '--get') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([Math]::Abs([double]$cfgAfterT2.values.HotAddedGlow - 0.88) -lt 0.001) "sdv-dev config immediately sees newly added HotAddedGlow=0.88 on remounted ModEntry!"
+        $afterT2Eval = Invoke-SdvRaw @('eval', '-c', 'new { days = LiveProbeMod.HotAddedSubsystem.ReplayedDays, bonus = LiveProbeMod.ProbeTarget.ComputeBonus(10) }') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([int]$afterT2Eval.result.days -eq 1) "Tier-2 replayed DayStarted exactly once on newly added HotAddedSubsystem (got $($afterT2Eval.result.days))"
+        Assert-True ([int]$afterT2Eval.result.bonus -eq 115) "Tier-2 cleanly unpatched old assembly Harmony hooks with zero double-patching (ComputeBonus(10)==115, got $($afterT2Eval.result.bonus))"
+
+        # (f) Tier-1 ON TOP OF Tier-2: tweak method body (+100 -> +200) on the remounted assembly!
+        $tier1After2Cs = $tier2Cs.Replace("private static int HotHelperBonus() => 100;", "private static int HotHelperBonus() => 200;")
+        [System.IO.File]::WriteAllText($modEntryPath, $tier1After2Cs, [System.Text.UTF8Encoding]::new($false))
+        $rTier1c = Invoke-SdvRaw @('reload', '--project', $liveModDir)
+        Assert-True ($rTier1c.Code -eq 0) "Tier-1 hot-patch on top of Tier-2 remount succeeded: $($rTier1c.Text)"
+        $rTier1cObj = $rTier1c.Stdout | ConvertFrom-Json
+        Assert-True ($rTier1cObj.tier -eq 'patch') "Post-remount method edit stayed on fast Tier-1 (`$($rTier1cObj.tier)`)"
+        $afterT1cEval = Invoke-SdvRaw @('eval', '-c', 'new { days = LiveProbeMod.HotAddedSubsystem.ReplayedDays, bonus = LiveProbeMod.ProbeTarget.ComputeBonus(10) }') | Select-Object -ExpandProperty Text | ConvertFrom-Json
+        Assert-True ([int]$afterT1cEval.result.bonus -eq 215 -and [int]$afterT1cEval.result.days -eq 1) "Tier-1 on top of Tier-2 updated ComputeBonus(10)->215 while preserving ReplayedDays==1!"
+        $hotPidAfter = (Invoke-SdvRaw @('live') | Select-Object -ExpandProperty Text | ConvertFrom-Json).pid
+        Assert-True ($hotPidBefore -eq $hotPidAfter) "Entire 5-round Two-Tier C# hot-reload sequence kept exact same SMAPI PID ($hotPidAfter)!"
+        Pass-Step "Two-Tier Zero-Restart C# Hot-Reload (Tier-3 safety guard + Tier-1 state-preserving patch + Tier-2 Collectible ALC remount + Tier-1 over Tier-2, elapsed=$($rTier1cObj.totalElapsedMs)ms)"
 
         # 7i. Verify 0 mod/SMAPI Error logs (ignoring vanilla notice when Steam client isn't open) & stop cleanly
         $errLogs = Invoke-SdvRaw @('logs', '--level', 'Error')

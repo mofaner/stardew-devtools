@@ -1423,28 +1423,74 @@ namespace SdvKb
 
         private static int RunReload(string[] args)
         {
+            string[] valOpts = { "--game-path", "-g", "--project", "-p", "--id", "--assets", "-a", "--tier", "--out", "-o" };
+            EnsureCommandOptions("reload", args, valOpts, "--reload-map", "--full-reload", "--force", "--dry-run");
+
             var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
             string? project = GetOption(args, "--project", "-p");
+            if (string.IsNullOrWhiteSpace(project))
+            {
+                string pos = GetPositionalQuery(args, valOpts);
+                if (!string.IsNullOrWhiteSpace(pos) && Directory.Exists(pos))
+                    project = pos;
+            }
+
             string? id = GetOption(args, "--id");
             string? assetsRaw = GetOption(args, "--assets", "-a");
+            string? dryOutPatch = GetOption(args, "--out", "-o");
             bool reloadMap = HasFlag(args, "--reload-map");
+            bool fullReload = HasFlag(args, "--full-reload");
+            bool force = HasFlag(args, "--force");
+            bool dryRun = HasFlag(args, "--dry-run");
+            string requestedTier = fullReload ? "remount" : (GetOption(args, "--tier") ?? "auto").Trim().ToLowerInvariant();
 
-            if (!string.IsNullOrWhiteSpace(project))
+            if (requestedTier != "auto" && requestedTier != "patch" && requestedTier != "remount")
             {
-                var issues = ModValidator.ValidateModDirectory(project!);
-                if (issues.Any(i => i.Severity == "ERROR"))
-                {
-                    PrintJson(new { ok = false, errors = issues });
-                    return 1;
-                }
-
-                string activeModsRoot = LiveGameController.GetActiveModsRoot(cfg.GamePath);
-                var res = DotNet6ModCompiler.BuildAndOptionallyDeploy(project!, cfg.GamePath, deploy: true, targetModsRootOverride: activeModsRoot);
-                if (string.IsNullOrWhiteSpace(id))
-                    id = res.UniqueId;
+                throw new ArgumentException($"Invalid `--tier {requestedTier}` (expected `auto`, `patch`, or `remount`).");
             }
 
             string[] assets = ParseCsvList(assetsRaw).ToArray();
+
+            if (!string.IsNullOrWhiteSpace(project))
+            {
+                string fullModDir = Path.GetFullPath(project!);
+                string manifestPath = Path.Combine(fullModDir, "manifest.json");
+                if (!File.Exists(manifestPath))
+                    throw new FileNotFoundException($"manifest.json not found in `{fullModDir}`.");
+
+                var manifestInfo = ModDependencyResolver.ParseManifestFile(manifestPath);
+                string? entryDll = manifestInfo?.EntryDll;
+                if (string.IsNullOrWhiteSpace(id))
+                    id = manifestInfo?.UniqueId;
+
+                // 分支 A：Content Patcher 内容包（无 EntryDll）——沿用 CP 热重载管线
+                if (string.IsNullOrWhiteSpace(entryDll))
+                {
+                    var issues = ModValidator.ValidateModDirectory(fullModDir, cfg.GamePath);
+                    if (issues.Any(i => i.Severity == "ERROR"))
+                    {
+                        PrintJson(new { ok = false, stage = "static_check", errors = issues });
+                        return 1;
+                    }
+
+                    string activeModsRoot = LiveGameController.GetActiveModsRoot(cfg.GamePath);
+                    var res = DotNet6ModCompiler.BuildAndOptionallyDeploy(fullModDir, cfg.GamePath, deploy: true, targetModsRootOverride: activeModsRoot);
+                    if (string.IsNullOrWhiteSpace(id))
+                        id = res.UniqueId;
+
+                    Console.WriteLine(BridgeClient.SendRequired(new
+                    {
+                        action = "reload_assets",
+                        uniqueId = id,
+                        assets,
+                        reloadMap
+                    }));
+                    return 0;
+                }
+
+                // 分支 B：C# SMAPI 模组 —— 双层零重启 C# + `.fx` 着色器 + 资源热更新管线！
+                return RunCSharpModHotReload(cfg, fullModDir, id!, entryDll!, requestedTier, force, dryRun, dryOutPatch, assets, reloadMap);
+            }
 
             Console.WriteLine(BridgeClient.SendRequired(new
             {
@@ -1454,6 +1500,259 @@ namespace SdvKb
                 reloadMap
             }));
             return 0;
+        }
+
+        private static int RunCSharpModHotReload(
+            KbConfig cfg,
+            string fullModDir,
+            string uniqueId,
+            string entryDll,
+            string requestedTier,
+            bool force,
+            bool dryRun,
+            string? dryOutPatch,
+            string[] assets,
+            bool reloadMap)
+        {
+            var totalSw = Stopwatch.StartNew();
+
+            bool loaded = false;
+            string? activeAsmName = null;
+            string? activeMvid = null;
+            string? loadedModDir = null;
+            bool hasProvidedApi = false;
+            int generation = 1;
+            var dependentMods = new List<string>();
+
+            if (dryRun)
+            {
+                var (latestAsm, latestMvid) = CSharpHotReloadCompiler.TryGetLatestBaselineInfo(uniqueId);
+                activeAsmName = latestAsm ?? Path.GetFileNameWithoutExtension(entryDll);
+                activeMvid = latestMvid;
+                loadedModDir = fullModDir;
+                loaded = true;
+            }
+            else
+            {
+                // 1. 先探测游戏内目标模组的当前活跃程序集 MVID、代数与依赖情况
+                string probeRaw = BridgeClient.SendJsonAllowingLogicalFailure(new
+                {
+                    action = "hot_reload_probe",
+                    uniqueId
+                }, out bool probeOk, connectTimeoutMs: 4000);
+
+                if (!probeOk)
+                {
+                    Console.WriteLine(probeRaw);
+                    return 1;
+                }
+
+                using (var probeDoc = JsonDocument.Parse(probeRaw))
+                {
+                    var root = probeDoc.RootElement;
+                    loaded = root.TryGetProperty("loaded", out var ldEl) && ldEl.ValueKind == JsonValueKind.True;
+                    if (root.TryGetProperty("activeAssemblyName", out var anEl) && anEl.ValueKind == JsonValueKind.String)
+                        activeAsmName = anEl.GetString();
+                    if (root.TryGetProperty("activeModuleVersionId", out var mvEl) && mvEl.ValueKind == JsonValueKind.String)
+                        activeMvid = mvEl.GetString();
+                    if (root.TryGetProperty("directoryPath", out var dpEl) && dpEl.ValueKind == JsonValueKind.String)
+                        loadedModDir = dpEl.GetString();
+                    if (root.TryGetProperty("hasProvidedApi", out var apiEl) && apiEl.ValueKind == JsonValueKind.True)
+                        hasProvidedApi = true;
+                    if (root.TryGetProperty("generation", out var genEl) && genEl.TryGetInt32(out int gVal))
+                        generation = gVal;
+                    if (root.TryGetProperty("dependentMods", out var depEl) && depEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in depEl.EnumerateArray())
+                        {
+                            if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                                dependentMods.Add(item.GetString()!);
+                        }
+                    }
+                }
+            }
+
+            if (!loaded)
+            {
+                PrintJson(new
+                {
+                    ok = false,
+                    stage = "probe",
+                    uniqueId,
+                    error = $"Mod `{uniqueId}` is not currently loaded in the running SMAPI session. Run `sdv-dev restart --project \"{fullModDir}\"` once to mount it."
+                });
+                return 1;
+            }
+
+            // 2. 在触碰运行中游戏前，完成 `.fx` 编译、全量 C# 编译、Harmony 补丁验签、静态检查与 Tier-1/Tier-2 判定
+            string activeModsRoot = LiveGameController.GetActiveModsRoot(cfg.GamePath);
+            var compileRes = CSharpHotReloadCompiler.CompileHotReloadPayload(
+                fullModDir,
+                cfg.GamePath,
+                activeModsRoot,
+                activeAsmName,
+                activeMvid,
+                loadedModDir,
+                requestedTier,
+                generation);
+
+            if (!compileRes.Success)
+            {
+                PrintJson(new
+                {
+                    ok = false,
+                    stage = compileRes.Stage,
+                    uniqueId,
+                    error = compileRes.ErrorMessage,
+                    issues = compileRes.ValidationIssues.Count > 0 ? compileRes.ValidationIssues : null
+                });
+                return 1;
+            }
+
+            var notices = new List<string>();
+            if (compileRes.SelectedTier == "remount" && hasProvidedApi && dependentMods.Count > 0)
+            {
+                string depList = string.Join(", ", dependentMods);
+                if (!force && requestedTier == "auto")
+                {
+                    notices.Add($"Mod `{uniqueId}` exposes `GetApi()` used by loaded dependent mod(s) [{depList}]; if a dependent mod cached an older API reference at GameLaunched, run `sdv-dev restart` to refresh both mods.");
+                }
+            }
+
+            if (dryRun)
+            {
+                if (!string.IsNullOrWhiteSpace(dryOutPatch) && compileRes.PatchAssemblyBytes != null && compileRes.PatchAssemblyBytes.Length > 0)
+                {
+                    File.WriteAllBytes(Path.GetFullPath(dryOutPatch!), compileRes.PatchAssemblyBytes);
+                }
+                totalSw.Stop();
+                PrintJson(new
+                {
+                    ok = true,
+                    dryRun = true,
+                    uniqueId,
+                    baselineModuleVersionId = activeMvid,
+                    newModuleVersionId = compileRes.NewModuleVersionId,
+                    tier = compileRes.SelectedTier,
+                    mode = compileRes.SelectedTier == "patch" ? "hot_patch_methods" : "hot_remount_instance",
+                    tierReason = compileRes.TierReason,
+                    patchAssemblyBytes = compileRes.PatchAssemblyBytes?.Length ?? 0,
+                    patchedMethods = compileRes.PatchMethods,
+                    addedHelpers = compileRes.AddedHelperMethodNames,
+                    compiledShaders = compileRes.CompiledShaders,
+                    totalElapsedMs = Math.Round(totalSw.Elapsed.TotalMilliseconds, 1)
+                });
+                return 0;
+            }
+
+            // 3. 先将最新的非二进制资产（`.mgfxo`、`assets/`、`i18n/`、`manifest.json`）同步到活跃 Mods 目录，以便 Bridge 立即热读新着色器与新翻译
+            string fallbackFolder = uniqueId;
+            string deployedModDir = DotNet6ModCompiler.DeployAssetsOnlyToModsRoot(fullModDir, activeModsRoot, fallbackFolder);
+            string realModsDir = Path.Combine(cfg.GamePath, "Mods");
+            if (!Path.GetFullPath(activeModsRoot).TrimEnd('\\', '/').Equals(Path.GetFullPath(realModsDir).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase) &&
+                DotNet6ModCompiler.ModsRootContainsMod(realModsDir, uniqueId, fallbackFolder))
+            {
+                DotNet6ModCompiler.DeployAssetsOnlyToModsRoot(fullModDir, realModsDir, fallbackFolder);
+            }
+
+            // 4. 向游戏主线程发送 Tier-1 原地方法补丁或 Tier-2 可回收 ALC 实例重挂载指令
+            string bridgeResp;
+            bool bridgeOk;
+            if (compileRes.SelectedTier == "patch")
+            {
+                bridgeResp = BridgeClient.SendJsonAllowingLogicalFailure(new
+                {
+                    action = "hot_reload_csharp",
+                    tier = "patch",
+                    uniqueId,
+                    generation,
+                    patchAssemblyBase64 = compileRes.PatchAssemblyBytes != null ? Convert.ToBase64String(compileRes.PatchAssemblyBytes) : null,
+                    patches = compileRes.PatchMethods,
+                    compiledShaders = compileRes.CompiledShaders.Count > 0 ? compileRes.CompiledShaders : null,
+                    assets,
+                    reloadMap
+                }, out bridgeOk, connectTimeoutMs: 5000);
+            }
+            else
+            {
+                bridgeResp = BridgeClient.SendJsonAllowingLogicalFailure(new
+                {
+                    action = "hot_reload_csharp",
+                    tier = "remount",
+                    uniqueId,
+                    generation,
+                    fullAssemblyBase64 = compileRes.FullAssemblyBytes != null ? Convert.ToBase64String(compileRes.FullAssemblyBytes) : null,
+                    fullPdbBase64 = compileRes.FullPdbBytes != null ? Convert.ToBase64String(compileRes.FullPdbBytes) : null,
+                    compiledShaders = compileRes.CompiledShaders.Count > 0 ? compileRes.CompiledShaders : null,
+                    assets,
+                    reloadMap
+                }, out bridgeOk, connectTimeoutMs: 5000);
+            }
+
+            if (!bridgeOk)
+            {
+                Console.WriteLine(bridgeResp);
+                return 1;
+            }
+
+            // 5. 热更生效后：无锁同步更新工程目录与活跃 Mods 目录上的磁盘 DLL（供后续 `sdv-dev eval` 与下次冷启动直接读取最新签名）
+            if (compileRes.FullAssemblyBytes != null)
+            {
+                SyncCompiledBinariesLockSafe(fullModDir, deployedModDir, entryDll, compileRes.FullAssemblyBytes, compileRes.FullPdbBytes);
+
+                // 关键基线不变量：仅当发生 Tier-2 全实例重挂载（内存活跃程序集切换到了新 MVID）时才提交新基线！
+                // Tier-1 热补丁期间内存基座程序集的 MVID 不变，保留原 MVID 基线可支持无限轮连续修改与随时改回原代码！
+                if (compileRes.SelectedTier == "remount" && compileRes.PendingNewBaseline != null)
+                {
+                    CSharpHotReloadCompiler.CommitBaselineSnapshot(compileRes.PendingNewBaseline, compileRes.FullAssemblyBytes);
+                }
+            }
+
+            totalSw.Stop();
+            PrintJson(new
+            {
+                ok = true,
+                uniqueId,
+                tier = compileRes.SelectedTier,
+                mode = compileRes.SelectedTier == "patch" ? "hot_patch_methods" : "hot_remount_instance",
+                tierReason = compileRes.TierReason,
+                totalElapsedMs = Math.Round(totalSw.Elapsed.TotalMilliseconds, 1),
+                addedHelpers = compileRes.AddedHelperMethodNames.Count > 0 ? compileRes.AddedHelperMethodNames : null,
+                compiledShaders = compileRes.CompiledShaders.Count > 0 ? compileRes.CompiledShaders : null,
+                notices = notices.Count > 0 ? notices : null,
+                bridge = JsonSerializer.Deserialize<object>(bridgeResp)
+            });
+            return 0;
+        }
+
+        private static void SyncCompiledBinariesLockSafe(
+            string fullModDir,
+            string deployedModDir,
+            string entryDll,
+            byte[] peBytes,
+            byte[]? pdbBytes)
+        {
+            foreach (var targetDir in new[] { fullModDir, deployedModDir }.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    string dstDll = Path.Combine(targetDir, entryDll);
+                    string tmpDll = dstDll + ".hotswap.tmp";
+                    File.WriteAllBytes(tmpDll, peBytes);
+                    DotNet6ModCompiler.MoveFileLockTolerant(tmpDll, dstDll, out _, out _);
+                    try { if (File.Exists(tmpDll)) File.Delete(tmpDll); } catch { }
+
+                    if (pdbBytes != null && pdbBytes.Length > 0)
+                    {
+                        string dstPdb = Path.ChangeExtension(dstDll, ".pdb");
+                        string tmpPdb = dstPdb + ".hotswap.tmp";
+                        File.WriteAllBytes(tmpPdb, pdbBytes);
+                        DotNet6ModCompiler.MoveFileLockTolerant(tmpPdb, dstPdb, out _, out _);
+                        try { if (File.Exists(tmpPdb)) File.Delete(tmpPdb); } catch { }
+                    }
+                }
+                catch { }
+            }
         }
 
         private static int RunReloadAssets(string[] args)
@@ -2801,7 +3100,7 @@ OPTIONS:
   live / window / saves       查看进程与真实窗口可见性 (`windowVisible`/`desktopName`)、运行期秒切前后台/隐藏控制台 (`window`)、列出存档
   start                       启动 SMAPI（`--isolated` 隔离秒开、`--hold` 配合宿主 Daemon 保活、`--no-console` 免黑框、`--background` 离屏隐藏）
   restart                     先 check+build（失败保留原进程），通过后无锁暂存热重启（支持 `--same-desktop` 无焦点原位刷新 / `--background`）
-  reload / reload-assets      免重启热重载 CP 包，或对 C#/CP 模组自动重编 `.fx` 并 0.2s 热刷内存 `Effect` 着色器与地图贴图
+  reload / reload-assets      零重启双层 C# 代码热更新（0.15s 原地改方法体保状态 / 0.3s 新增类或字段自动重挂载）+ `.fx` 着色器与 CP 热刷
   config                      免重启 0.05 秒实时读取/修改/重置模组配置（`--get [Key]` / `--set Key=Val` / `--reset`）
   screenshot                  实机截图：`--at`、`--time`、`--weather`、`--flash 0.95`、`--zoom`、`--tour` 巡检总览、`--ab-compare`、`--burst`
   input / pad                 无焦点键鼠与手柄模拟：`input --hold W`、`pad --press LT+LeftStick,LB,DPadDown,A`（同步注入真实 `GamePadState`）
@@ -2952,11 +3251,29 @@ OPTIONS:
   - 内置变量：`Helper` (`IModHelper`), `Monitor` (`IMonitor`), `Player` (`Farmer`), `Location` (`GameLocation`)。");
                     break;
 
+                case "reload":
+                case "hot-reload":
+                case "hotreload":
+                    Console.WriteLine(@"# sdv-dev reload — 零重启双层 C# 模组热更新 + .fx 着色器内存热刷 + Content Patcher 热重载
+
+用法：
+  sdv-dev reload --project <ModDir> [--tier auto|patch|remount] [--full-reload] [--dry-run] [--assets <A,B>] [--reload-map]
+  sdv-dev reload <ModDir>                                              支持直接传模组目录位置参数（`--dry-run` 可免开游戏离线预演热更分层与补丁编译）
+
+双层 C# 零重启热更机制（默认 `--tier auto` 自动识别并路由）：
+  1. Tier 1 (`--tier patch`，~0.15s 原地函数热补丁，100% 状态保留)：
+     - 触发条件：仅修改了实例/静态方法函数体（含普通方法、渲染循环、`[HarmonyPrefix]`/`[HarmonyPostfix]` 补丁逻辑）或新增了辅助函数，且未增删类/字段/`ModConfig` 属性/未改动 `Mod.Entry` 事件绑定；
+     - 效果：`ModEntry` 实例、`PerScreen` GPU `RenderTarget2D` 显存缓冲、当前正打开的自定义 `IClickableMenu` 菜单与世界状态 **100% 原地保留不丢失**，新逻辑下一帧立即生效！
+  2. Tier 2 (`--tier remount` 或 `--full-reload`，~0.3s 可回收 ALC 全实例重挂载)：
+     - 触发条件：新增了类/菜单、新增了字段或 `ModConfig` 配置项、修改了 `Entry()` 事件注册、或新增/修改了 `[HarmonyPatch]` 特性时自动升级；
+     - 效果：在主线程自动解绑旧模组的全部 Harmony 补丁、清理 SMAPI `EventManager` 事件订阅与 `CommandManager` 控制台命令、注销旧 GMCM 菜单，在 `CollectibleAssemblyLoadContext` 中无文件锁重装新实例并定向重放 `GameLaunched -> SaveLoaded -> DayStarted`！
+  3. 安全闸门：先在内存完成 `.fx` 编译、全量 C# 编译、Harmony 补丁静态验签与 `check`；任何语法或签名错误均在触碰运行中游戏前直接中止，原游戏毫发无损！");
+                    break;
+
                 case "start":
                 case "restart":
                 case "window":
                 case "win":
-                case "reload":
                 case "live":
                 case "saves":
                 case "stop":
@@ -2978,7 +3295,7 @@ OPTIONS:
       无需重启游戏，运行中 10ms 秒切前后台窗口显示，或单独隐藏/恢复 SMAPI 黑色控制台窗口！
   sdv-dev restart --project <dir> [--isolated | --full-mods] [--extra-mods Id1,Id2] [--no-console] [--same-desktop | --background] --test-world
       先执行 check+build（失败不关原游戏），通过后无锁暂存并在旧进程退出后自动替换 DLL；加载超过 10s 时实时向 stderr 输出心跳进度！
-  sdv-dev reload --project <cpDir> [--assets A,B]                      免重启热重载 Content Patcher 包
+  sdv-dev reload --project <dir> [--tier auto|patch|remount]           零重启热更 C# 代码（0.15s 原地改方法体保状态 / 0.3s 结构变更自动重挂载）与 CP 包
   sdv-dev reload-assets --project <dir> --assets Maps/MyMap            免重启热刷 C#/CP 模组的地图与贴图资产
   sdv-dev config <ModId> [--get [Key] | --set Key=Val ...] [--no-save] 免重启 0.05 秒实时读写模组配置
 
@@ -3274,7 +3591,7 @@ OPTIONS:
             "--ab", "--ab-compare", "--ab-toggle", "--action", "--add-item", "--advance-days", "--aim-tile", "--all-mods", "--allow-events", "--api-base", "--api-key", "--asm", "--asset", "--assets", "--at", "--author", "--auto-crop",
             "--background", "--both", "--burst", "--button", "--bypass-festival", "--cat", "--category", "--cell", "--changelog", "--changelog-file", "--clear", "--clear-key", "--click", "--close", "--code", "--code-b64", "--cold", "--config", "--context", "--cp", "--cp-trace", "--crop",
             "--day", "--days", "--db", "--debug-overlay", "--debug", "--defines", "--deploy", "--description", "--docs-only", "--docs-out", "--drop-in", "--dropin", "--dry-run",
-            "--entry", "--export", "--extra-mods", "--facing-up", "--facing", "--file", "--file-id", "--file-name", "--flash", "--focus", "--force", "--friendship", "--full-mods", "--full",
+            "--entry", "--export", "--extra-mods", "--facing-up", "--facing", "--file", "--file-id", "--file-name", "--flash", "--focus", "--force", "--friendship", "--full-mods", "--full-reload", "--full",
             "--game-domain", "--game-path", "--gamepad", "--get", "--github", "--give", "--godmode", "--grep", "--grid", "--headless", "--heal", "--help", "--hide", "--hide-console", "--hold", "--hover", "--id", "--idle-timeout", "--il", "--include-back", "--instructions", "--interval-ms", "--interval-ticks", "--invincible", "--isolated",
             "--json", "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key", "--key-status", "--keys", "--kind", "--layer", "--level", "--limit", "--lines", "--list-assets", "--list",
             "--mail", "--match", "--min-version", "--mod", "--mode", "--mods-path", "--money", "--move", "--ms", "--name", "--near", "--new-file", "--new-test-save", "--nexus-id",
@@ -3282,7 +3599,7 @@ OPTIONS:
             "--out", "--output", "--pan", "--pan-test", "--place", "--power", "--prefab", "--preset", "--press", "--profile", "--project", "--rect", "--refill", "--reload-map",
             "--reset", "--reset-test-world", "--response", "--right-click", "--same-desktop", "--save", "--scale", "--screen", "--script-b64", "--script", "--scroll", "--search",
             "--season", "--seconds", "--set", "--set-key", "--settle-ticks", "--show", "--show-console", "--show-paths", "--single-target", "--size", "--skip-check", "--skip-events", "--skip", "--spec", "--speed", "--status", "--stdin", "--step",
-            "--tail", "--tap", "--target", "--test-world", "--theme", "--ticks", "--tile-size", "--time", "--timeout", "--tool", "--top", "--tour", "--trace",
+            "--tail", "--tap", "--target", "--test-world", "--theme", "--ticks", "--tier", "--tile-size", "--time", "--timeout", "--tool", "--top", "--tour", "--trace",
             "--ui", "--ui-overlay", "--unpack", "--until-ready", "--use-tool", "--version", "--visible", "--walk", "--walk-dir", "--weather", "--with-mods", "--xy", "--year", "--zip", "--zoom",
             "-a", "-c", "-C", "-d", "-e", "-f", "-F", "-g", "-h", "-k", "-l", "-m", "-n", "-o", "-p", "-r", "-s", "-t", "-w", "-y", "-z", "-"
         };
@@ -3292,7 +3609,7 @@ OPTIONS:
         {
             "--all-mods", "--allow-events", "--auto-crop", "--background", "--both", "--bypass-festival", "--clear", "--clear-key", "--close",
             "--cold", "--cp-trace", "--debug", "--debug-overlay", "--deploy", "--docs-only", "--dry-run", "--facing-up",
-            "--focus", "--force", "--full", "--full-mods", "--godmode", "--grid", "--headless", "--heal", "--help", "-h",
+            "--focus", "--force", "--full", "--full-mods", "--full-reload", "--godmode", "--grid", "--headless", "--heal", "--help", "-h",
             "--hide", "--hide-console", "--il", "--include-back", "--instructions", "--isolated", "--json",
             "--keep-cjk-folder", "--keep-events", "--keep-old", "--keep-seen", "--keep-window", "--key-status",
             "--list", "--list-assets", "--new-file", "--new-test-save", "--no-archive", "--no-back", "--no-bbox", "--no-bypass-festival",
@@ -3325,7 +3642,9 @@ OPTIONS:
             ["--buttons"] = "`--press` or `--hold`",
             ["--btn"] = "`--press` or `--hold`",
             ["--direction"] = "`--walk-dir`",
-            ["--dir-walk"] = "`--walk-dir`"
+            ["--dir-walk"] = "`--walk-dir`",
+            ["--remount"] = "`--tier remount` or `--full-reload`",
+            ["--hot"] = "`--tier patch`"
         };
 
         private static void ValidateNoUnknownGlobalFlags(string cmd, string[] args)

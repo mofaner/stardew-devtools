@@ -2,7 +2,7 @@
 
 面向 AI Agent 与开发者的星露谷物语 1.6 模组开发资料库、静态体检与实机自动化测试工具（`sdv-dev` CLI + AI Skill）。
 
-内置原版、SMAPI、`MonoGame` 与 `xTile` 接口检索及源码反编译、1.6 数据表结构、中英原版条目、XACT 音效与官方 Wiki 离线资料库；支持 C# 工程与 `.fx` HLSL 着色器免安装工具链编译、GMCM 配置菜单生成、1.6 语义/跨表外键/NPC/Harmony/MonoGame 渲染静态校验、`.tmx` 与 CP `EditMap` 地图贴图离线渲染，以及隔离进档交互、免重启改配置、A/B 光影对比与动态四宫格截图、快照回档和帧耗时/IL 实机自动化测试。
+内置原版、SMAPI、`MonoGame` 与 `xTile` 接口检索及源码反编译、1.6 数据表结构、中英原版条目、XACT 音效与官方 Wiki 离线资料库；支持 C# 工程与 `.fx` HLSL 着色器免安装工具链编译、GMCM 配置菜单生成、1.6 语义/跨表外键/NPC/Harmony/MonoGame 渲染静态校验、`.tmx` 与 CP `EditMap` 地图贴图离线渲染，以及隔离进档交互、**零重启双层 C# 代码与着色器热更新**、免重启改配置、A/B 光影对比与动态四宫格截图、快照回档和帧耗时/IL 实机自动化测试。
 
 ---
 
@@ -76,7 +76,8 @@ sdv-dev map-check assets/IslandBay.tmx --entry 10,2
 ```powershell
 sdv-dev start --isolated --no-console --hold --project .\MyShaderMod --test-world # 免黑框启动并维持宿主 Daemon 保活（加 --background 离屏隐藏且空闲超时自毁）
 sdv-dev window --background                                # 运行中免重启 10ms 秒切为离屏隐藏模式（--show 切回桌面）
-sdv-dev reload-assets --project .\MyShaderMod              # 改完 .fx 着色器免重启 0.2s 自动重编并热刷内存 Effect！
+sdv-dev reload --project .\MyShaderMod                     # 零重启双层 C# + .fx 热更新（0.15s 原地改方法体保状态 / 0.3s 新增类或字段自动重挂载）
+sdv-dev reload-assets --project .\MyShaderMod              # 仅改 .fx 着色器或贴图时 0.2s 免重编 C# 热刷内存 Effect！
 sdv-dev env --weather storm --time 2000 --flash 0.95       # 秒切雨夜/雷暴并定格闪电瞬间（防每帧衰减；--weather sun 恢复晴天）
 sdv-dev world --zoom 0.80 --time 1800                      # 安全切换视野缩放（自动重建 Game1.screen 防右侧 UV 撕裂）
 sdv-dev config Author.MyShaderMod --set SunsetWarmth=1.4   # 0.05 秒免重启实时改内存配置（加 --reset 一键恢复默认）

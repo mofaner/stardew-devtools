@@ -122,5 +122,25 @@ namespace SdvKb.Build
 
             asm.Write(outFile);
         }
+
+        /// <summary>
+        /// 在内存中直接将当前运行中的模组程序集字节码 (`byte[]`) 公开化（所有私有字段、属性、嵌套类与方法转为 `public`），
+        /// 供 Tier-1 函数级热重载补丁编译时无障碍读写原 `ModEntry` / 子渲染器的私有成员。
+        /// </summary>
+        public static byte[] PublicizeAssemblyBytesInMemory(byte[] rawAssemblyBytes)
+        {
+            var options = new AssemblyPublicizerOptions
+            {
+                Target = PublicizeTarget.All,
+                Strip = false,
+                IncludeOriginalAttributesAttribute = false
+            };
+
+            var asm = AssemblyDefinition.FromBytes(rawAssemblyBytes);
+            AssemblyPublicizer.Publicize(asm, options);
+            using var ms = new MemoryStream();
+            asm.ManifestModule!.Write(ms);
+            return ms.ToArray();
+        }
     }
 }
