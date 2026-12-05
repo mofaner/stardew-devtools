@@ -880,7 +880,7 @@ namespace SdvKb
             {
                 "--project", "-p", "--game-path", "-g",
                 "--set-key", "--api-key", "--api-base",
-                "--nexus-id", "--file-id", "--zip", "--version",
+                "--nexus-id", "--file-id", "--zip", "-z", "--version",
                 "--file-name", "--name", "--description", "-d",
                 "--changelog", "-m", "--changelog-file", "-F",
                 "--category", "--game-domain"
@@ -893,6 +893,12 @@ namespace SdvKb
                 "--no-archive", "--keep-old",
                 "--no-update-version", "--new-file",
                 "--skip-check", "--dry-run", "--force");
+
+            if (args.Length == 0)
+            {
+                PrintHelp("publish");
+                return 1;
+            }
 
             string? setKey = GetOption(args, "--set-key");
             bool clearKey = HasFlag(args, "--clear-key");
@@ -939,10 +945,24 @@ namespace SdvKb
                 return 0;
             }
 
-            var cfg = KbConfig.Load(GetOption(args, "--game-path", "-g"));
-            string modPath = GetOption(args, "--project", "-p") ?? GetPositionalQuery(args, valOpts);
-            if (string.IsNullOrWhiteSpace(modPath))
-                modPath = Directory.GetCurrentDirectory();
+            string? explicitZip = GetOption(args, "--zip", "-z");
+            string? explicitProject = GetOption(args, "--project", "-p");
+            string positional = GetPositionalQuery(args, valOpts);
+
+            string? zipPath = explicitZip;
+            string? optionalModDir = explicitProject;
+            if (string.IsNullOrWhiteSpace(zipPath) && !string.IsNullOrWhiteSpace(positional))
+            {
+                if (positional.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || File.Exists(positional))
+                    zipPath = positional;
+                else
+                    optionalModDir ??= positional;
+            }
+
+            if (string.IsNullOrWhiteSpace(zipPath))
+            {
+                throw new ArgumentException(NexusPublisher.BuildMissingZipErrorMessage(optionalModDir ?? Directory.GetCurrentDirectory()));
+            }
 
             string? changelog = GetOption(args, "--changelog", "-m");
             string? changelogFile = GetOption(args, "--changelog-file", "-F");
@@ -961,13 +981,12 @@ namespace SdvKb
 
             var pubOpts = new NexusPublishOptions
             {
-                ModDir = modPath,
-                GamePath = cfg.GamePath,
+                ZipPath = zipPath!,
+                OptionalModDir = optionalModDir,
                 ExplicitApiKey = GetOption(args, "--api-key"),
                 ApiBaseOverride = GetOption(args, "--api-base"),
                 ExplicitNexusModId = GetOption(args, "--nexus-id"),
                 ExplicitFileId = GetOption(args, "--file-id"),
-                ExplicitZipPath = GetOption(args, "--zip"),
                 VersionOverride = GetOption(args, "--version"),
                 DisplayFileName = GetOption(args, "--file-name", "--name"),
                 FileDescription = GetOption(args, "--description", "-d"),
@@ -977,7 +996,6 @@ namespace SdvKb
                 ArchiveExistingFile = !HasFlag(args, "--no-archive", "--keep-old"),
                 UpdateModVersion = !HasFlag(args, "--no-update-version"),
                 CreateNewFileChain = HasFlag(args, "--new-file"),
-                SkipStaticCheck = HasFlag(args, "--skip-check"),
                 DryRun = HasFlag(args, "--dry-run"),
                 ForceSameVersion = HasFlag(args, "--force")
             };
@@ -3187,7 +3205,7 @@ OPTIONS:
   check                       深度静态校验（1.6 GameData/跨表外键断链/NPC日程对话肖像/.fx着色器/Harmony验签/MonoGame渲染坑/联机隐患/.tmx）
   build                       免 SDK 秒编 C# 模组与全部 `*.fx` 着色器（默认启用 `AssemblyPublicizer` 免反射直访私有成员 + Harmony 验签）
   pack                        规范化发布打包：自动编译+全量静态校验并生成纯英文顶层目录、剔除源码/`.fx`/PDB 的 `<ModName> <Version>.zip`
-  publish                     Nexus Mods 官方 API v3 免验证一键更新发版（自动识别 `Nexus:<ID>`、直传新包、归档旧版并同步 Changelog）
+  publish                     Nexus Mods 官方 API v3 直传指定 `.zip` 成品包（零重编译/零二次检查，自动识别包内 `Nexus:<ID>`、归档旧版并同步 Changelog）
 
 地图、精灵图与贴图离线/实机工具链:
   tilesheet                   从原版解包目录导出贴图 PNG，支持 `--grid` 自动叠加 `0..N` TileIndex 编号网格
@@ -3548,13 +3566,13 @@ OPTIONS:
       免装 .NET SDK 秒编 .NET 6.0 C# 模组并自动将工程内全部 `*.fx` 编译为 `.mgfxo`；加 `--deploy` 时默认无锁同步到真实 `<GamePath>\Mods` 及已存在的 `isolated-mods` 双端目录（免手写 `Copy-Item`）！
   sdv-dev pack [--project <ModDir>] [--out <Release.zip>] [--skip-check]
       编译 + 全量静态校验通过后，生成纯 ASCII 英文顶层目录 `<ModName>/manifest.json`、剔除全部源码/`.fx`/PDB/临时配置的标准发布压缩包并输出 SHA256。
-  sdv-dev publish [<ModDir>] [--changelog ""<更新日志>"" | -F <notes.md>] [--description ""<=255字简述""] [--dry-run]
-      走官方 Nexus Mods Upload API v3 免浏览器一键发版更新（详情见 `sdv-dev help publish`）。");
+  sdv-dev publish <Release.zip> [--changelog ""<更新日志>"" | -F <notes.md>] [--description ""<=255字简述""] [--dry-run]
+      将指定 `.zip` 成品包通过官方 Nexus Mods Upload API v3 原样直传发版（不二次编译或体检，详情见 `sdv-dev help publish`）。");
                     break;
 
                 case "publish":
                 case "nexus-publish":
-                    Console.WriteLine(@"# sdv-dev publish — Nexus Mods 官方 API v3 免浏览器/免人机验证一键更新发版 (1 -> N)
+                    Console.WriteLine(@"# sdv-dev publish — Nexus Mods 官方 API v3 指定 `.zip` 免浏览器/免人机验证直传发版 (1 -> N)
 
 首次配置 API Key（只需执行一次，保存在 `~/.local/share/sdv-dev/config.json`，也可设环境变量 `NEXUS_API_KEY`）：
   sdv-dev publish --set-key <YOUR_PERSONAL_API_KEY>
@@ -3562,16 +3580,16 @@ OPTIONS:
   sdv-dev publish --clear-key                          清除本地保存的 API Key
   - 获取位置：登录 nexusmods.com -> 头像 Site Preferences -> API Access -> Personal API Key。
 
-日常一键发版更新用法：
-  sdv-dev publish [<ModDir>] --dry-run                 不上传文件，仅执行本地编译体检打包 + 远端 Nexus 模组与旧版本更新链预检
-  sdv-dev publish [<ModDir>] --changelog ""修复姜岛水面着色器 UV；优化日落色温""
-  sdv-dev publish [<ModDir>] --changelog-file CHANGELOG_4.1.0.md [--description ""Natural lighting & water shader""]
+指定 `.zip` 成品包直传更新用法（不触发编译或静态检查，原样上传指定压缩包）：
+  sdv-dev publish <Archive.zip> --dry-run              不上传文件，仅只读解析 `.zip` 包内 `manifest.json` + 预检远端 Nexus 更新链
+  sdv-dev publish <Archive.zip> --changelog ""修复姜岛水面着色器 UV；优化日落色温""
+  sdv-dev publish --zip <Archive.zip> --changelog-file CHANGELOG_4.1.0.md [--description ""Natural lighting & water shader""]
 
 完整闭环与参数说明：
-  1. 自动执行 `build + check + pack`（纯 ASCII 英文顶层目录 `.zip`，剔除 `.cs`/`.fx`/`.pdb`/`config.json`）；
-  2. 自动读取 `manifest.json` 中的 `""UpdateKeys"": [""Nexus:56176""]` 与 `""Version""`，向官方 API v3 换取全局 `mod_id` 并自动定位 `main` 主文件更新链 `file_id`（无需手动查 `file_id`；若远端版本已相同则默认拦截防重传，可用 `--force` 覆盖）；
+  1. 职责解耦：先用 `sdv-dev pack <ModDir>`（或你自己的打包流程）生成最终 `.zip`，再将 `.zip` 路径传给 `sdv-dev publish` 原样上传，绝不二次编译、重跑静态检查或篡改包体；
+  2. 直接从 `.zip` 包内的 `manifest.json` 只读提取 `""UpdateKeys"": [""Nexus:56176""]` 与 `""Version""`（亦可用 `--nexus-id <id>` / `--version <ver>` 显式指定），向官方 API v3 换取全局 `mod_id` 并自动定位 `main` 主文件更新链 `file_id`（若远端版本已相同则默认拦截防重传，可用 `--force` 覆盖）；
   3. 走 S3 预签名分片直传 -> `finalise` -> 轮询 `available` -> 发布新文件版本，默认开启归档旧版（`--no-archive` 可关闭）并同步更新模组主页版本号（`--no-update-version` 可关闭）；
-  4. 若传入 `--changelog` (`-m`) 或 `--changelog-file` (`-F`)，自动追加至 N 网 Logs 更新日志页；`--description` (`-d`) 为文件卡片简述（官方上限 255 字符）；支持 `--category main|optional|miscellaneous` 与 `--new-file`。");
+  4. 若传入 `--changelog` (`-m`) 或 `--changelog-file` (`-F`)，自动追加至 N 网 Logs 更新日志页；`--description` (`-d`) 为文件卡片简述（官方上限 255 字符）；支持 `--category main|optional|miscellaneous`、`--file-id` 与 `--new-file`。");
                     break;
 
                 case "sprite":

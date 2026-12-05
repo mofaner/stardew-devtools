@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -14,13 +15,12 @@ namespace SdvKb.Build
 {
     public sealed class NexusPublishOptions
     {
-        public string ModDir { get; set; } = string.Empty;
-        public string GamePath { get; set; } = string.Empty;
+        public string ZipPath { get; set; } = string.Empty;
+        public string? OptionalModDir { get; set; }
         public string? ExplicitApiKey { get; set; }
         public string? ApiBaseOverride { get; set; }
         public string? ExplicitNexusModId { get; set; }
         public string? ExplicitFileId { get; set; }
-        public string? ExplicitZipPath { get; set; }
         public string? VersionOverride { get; set; }
         public string? DisplayFileName { get; set; }
         public string? FileDescription { get; set; }
@@ -30,7 +30,6 @@ namespace SdvKb.Build
         public bool ArchiveExistingFile { get; set; } = true;
         public bool UpdateModVersion { get; set; } = true;
         public bool CreateNewFileChain { get; set; }
-        public bool SkipStaticCheck { get; set; }
         public bool DryRun { get; set; }
         public bool ForceSameVersion { get; set; }
     }
@@ -63,13 +62,15 @@ namespace SdvKb.Build
 
     /// <summary>
     /// 通过 Nexus Mods 官方公开 Upload API v3 (`https://api.nexusmods.com/v3`，与官方 GitHub Action `Nexus-Mods/upload-action` 同源接口)
-    /// 实现已建页模组的 `1 -> N` 免浏览器、免人机验证一键发版更新：
-    /// 1. 自动执行 `ModPackager.PackageMod`（编译 C# + `.fx -> .mgfxo`、跑 1.6 深度静态校验、生成纯 ASCII 英文顶层目录 `.zip`）；
-    /// 2. 从 `manifest.json` 的 `"UpdateKeys": ["Nexus:56176"]` 提取 `game_scoped_id`，调 `GET /games/stardewvalley/mods/{id}` 换取 v3 全局 `mod_id`；
-    /// 3. 自动查询当前 `main` 主文件更新链的 `file_id`（用户无需去网页后台翻找 `file_id`；若主页尚无主文件则自动回退 `POST /mod-files` 创建首包）；
-    /// 4. 走 S3 预签名分片上传 (`/uploads/multipart` -> `PUT` 分片取 `ETag` -> XML 合并 -> `/finalise` -> 轮询 `available`)；
-    /// 5. 调 `POST /mod-files/{file_id}/versions` 发布新版本、自动归档旧版本 (`archive_existing_file: true`) 并同步更新主页版本号 (`update_mod_version: true`)；
-    /// 6. 若提供了 `--changelog`，调 `POST /mods/{global_mod_id}/changelogs` 同步写入更新日志。
+    /// 实现已建页模组的 `1 -> N` 免浏览器、免人机验证一键直传更新：
+    ///
+    /// 【设计原则：纯 `.zip` 原样直传，绝不二次触发编译或静态检查】：
+    /// - 构建与静态校验归属 `sdv-dev build` / `check` / `pack`；`publish` 只接收已经准备好的 `.zip` 成品包并原封不动上传；
+    /// - 直接从 `.zip` 包内的 `manifest.json` 只读提取 `"UpdateKeys": ["Nexus:56176"]`、`"Version"`、`"Name"` 与顶层目录名，无需依赖源码目录或游戏目录；
+    /// - 自动换取 v3 全局 `mod_id`、自动定位当前 `main` 主文件更新链 `file_id`（无主文件时自动回退 `POST /mod-files` 创建首包）；
+    /// - 走 S3 预签名分片上传 (`/uploads/multipart` -> `PUT` 分片取 `ETag` -> XML 合并 -> `/finalise` -> 轮询 `available`)；
+    /// - 调 `POST /mod-files/{file_id}/versions` 发布新版本、默认归档旧版 (`archive_existing_file: true`) 并同步更新主页版本号 (`update_mod_version: true`)；
+    /// - 若提供了 `--changelog` / `--changelog-file`，同步写入 `/mods/{global_mod_id}/changelogs`。
     /// </summary>
     public static class NexusPublisher
     {
@@ -81,6 +82,18 @@ namespace SdvKb.Build
             AllowTrailingCommas = true
         };
 
+        private sealed class ZipManifestCandidate
+        {
+            public string EntryPath { get; init; } = string.Empty;
+            public int Depth { get; init; }
+            public string TopFolder { get; init; } = string.Empty;
+            public string UniqueId { get; init; } = string.Empty;
+            public string ModName { get; init; } = string.Empty;
+            public string Version { get; init; } = string.Empty;
+            public string? NexusId { get; init; }
+            public bool IsContentPack { get; init; }
+        }
+
         public static string MaskApiKey(string? key)
         {
             if (string.IsNullOrWhiteSpace(key))
@@ -91,14 +104,33 @@ namespace SdvKb.Build
             return $"{trimmed.Substring(0, 4)}...{trimmed.Substring(trimmed.Length - 4)} (len={trimmed.Length})";
         }
 
-        public static string ExtractNexusModIdFromManifest(string modDir)
+        public static string BuildMissingZipErrorMessage(string? candidateModDir)
         {
-            string manifestPath = Path.Combine(Path.GetFullPath(modDir), "manifest.json");
-            if (!File.Exists(manifestPath))
-                throw new FileNotFoundException($"Missing `manifest.json` in `{modDir}`.");
+            string? latestZip = null;
+            if (!string.IsNullOrWhiteSpace(candidateModDir) && Directory.Exists(candidateModDir))
+            {
+                string relDir = Path.Combine(Path.GetFullPath(candidateModDir!), "releases");
+                if (Directory.Exists(relDir))
+                {
+                    latestZip = Directory.GetFiles(relDir, "*.zip", SearchOption.TopDirectoryOnly)
+                        .OrderByDescending(File.GetLastWriteTimeUtc)
+                        .FirstOrDefault();
+                }
+            }
 
-            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8), JsoncReadOpts);
-            foreach (var p in doc.RootElement.EnumerateObject())
+            if (!string.IsNullOrEmpty(latestZip))
+            {
+                return $"`sdv-dev publish` requires an explicit `.zip` archive (`sdv-dev publish \"{latestZip}\"` or `--zip <Archive.zip>`) " +
+                       "and does not re-run build or static checks. Pass that `.zip` directly, or run `sdv-dev pack` first if you need a fresh archive.";
+            }
+
+            return "`sdv-dev publish` requires an explicit `.zip` archive (`sdv-dev publish <Archive.zip>` or `--zip <Archive.zip>`) " +
+                   "and does not re-run build or static checks. Build your archive first (e.g. `sdv-dev pack <ModDir>`), then pass the generated `.zip` to `sdv-dev publish`.";
+        }
+
+        private static string? TryExtractNexusIdFromJsonRoot(JsonElement root)
+        {
+            foreach (var p in root.EnumerateObject())
             {
                 if (!p.Name.Equals("UpdateKeys", StringComparison.OrdinalIgnoreCase) || p.Value.ValueKind != JsonValueKind.Array)
                     continue;
@@ -117,18 +149,195 @@ namespace SdvKb.Build
                     }
                 }
             }
+            return null;
+        }
 
-            throw new InvalidOperationException(
-                "Could not find a valid `\"Nexus:<ModId>\"` entry in `manifest.json` -> `UpdateKeys` (e.g. `\"UpdateKeys\": [\"Nexus:56176\"]`). " +
-                "Create the initial mod page once on nexusmods.com, add its numeric ID to `UpdateKeys` (or pass `--nexus-id <id>`), and re-run `sdv-dev publish`.");
+        private static string? GetCaseInsensitiveString(JsonElement root, string propName)
+        {
+            foreach (var p in root.EnumerateObject())
+            {
+                if (p.Name.Equals(propName, StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String)
+                    return p.Value.GetString();
+            }
+            return null;
+        }
+
+        private static bool HasCaseInsensitiveProperty(JsonElement root, string propName)
+        {
+            foreach (var p in root.EnumerateObject())
+            {
+                if (p.Name.Equals(propName, StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind != JsonValueKind.Null)
+                    return true;
+            }
+            return false;
+        }
+
+        private static string? TryExtractNexusIdFromDiskManifest(string? modDir)
+        {
+            if (string.IsNullOrWhiteSpace(modDir))
+                return null;
+            string manifestPath = Path.Combine(Path.GetFullPath(modDir!), "manifest.json");
+            if (!File.Exists(manifestPath))
+                return null;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8), JsoncReadOpts);
+                return TryExtractNexusIdFromJsonRoot(doc.RootElement);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static (ModPackageResult PackageInfo, string? DetectedNexusId) InspectPrebuiltZipArchive(
+            string rawZipPath,
+            string? versionOverride,
+            string? optionalModDir)
+        {
+            if (string.IsNullOrWhiteSpace(rawZipPath))
+                throw new ArgumentException(BuildMissingZipErrorMessage(optionalModDir));
+
+            string fullZipPath = Path.GetFullPath(rawZipPath);
+            if (Directory.Exists(fullZipPath))
+                throw new ArgumentException(BuildMissingZipErrorMessage(fullZipPath));
+
+            if (!File.Exists(fullZipPath))
+                throw new FileNotFoundException($"Archive `{fullZipPath}` does not exist.");
+
+            var fileEntries = new List<string>();
+            var topFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var manifests = new List<ZipManifestCandidate>();
+
+            using (var zip = ZipFile.OpenRead(fullZipPath))
+            {
+                foreach (var entry in zip.Entries)
+                {
+                    if (string.IsNullOrEmpty(entry.Name))
+                        continue;
+
+                    string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrEmpty(norm))
+                        continue;
+
+                    fileEntries.Add(norm);
+                    string[] parts = norm.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 2)
+                        topFolders.Add(parts[0]);
+
+                    if (entry.Name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            using var s = entry.Open();
+                            using var sr = new StreamReader(s, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                            string rawJson = sr.ReadToEnd();
+                            using var doc = JsonDocument.Parse(rawJson, JsoncReadOpts);
+                            var root = doc.RootElement;
+                            if (root.ValueKind == JsonValueKind.Object)
+                            {
+                                manifests.Add(new ZipManifestCandidate
+                                {
+                                    EntryPath = norm,
+                                    Depth = parts.Length,
+                                    TopFolder = parts.Length >= 2 ? parts[0] : string.Empty,
+                                    UniqueId = GetCaseInsensitiveString(root, "UniqueID")?.Trim() ?? string.Empty,
+                                    ModName = GetCaseInsensitiveString(root, "Name")?.Trim() ?? string.Empty,
+                                    Version = GetCaseInsensitiveString(root, "Version")?.Trim() ?? string.Empty,
+                                    NexusId = TryExtractNexusIdFromJsonRoot(root),
+                                    IsContentPack = HasCaseInsensitiveProperty(root, "ContentPackFor")
+                                });
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore malformed secondary manifest if another valid manifest exists
+                        }
+                    }
+                }
+            }
+
+            if (fileEntries.Count == 0)
+                throw new InvalidDataException($"Archive `{fullZipPath}` contains 0 files.");
+
+            var primary = manifests
+                .OrderBy(m => string.IsNullOrEmpty(m.NexusId) ? 1 : 0)
+                .ThenBy(m => m.Depth)
+                .ThenBy(m => m.IsContentPack ? 1 : 0)
+                .ThenBy(m => m.EntryPath, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+
+            string zipStem = Path.GetFileNameWithoutExtension(fullZipPath);
+            string uniqueId = primary?.UniqueId ?? string.Empty;
+            string modName = !string.IsNullOrWhiteSpace(primary?.ModName) ? primary!.ModName : zipStem;
+
+            string? resolvedVer = !string.IsNullOrWhiteSpace(versionOverride)
+                ? versionOverride!.Trim()
+                : primary?.Version;
+
+            if (!string.IsNullOrWhiteSpace(resolvedVer) &&
+                (resolvedVer!.IndexOf("REPLACE_ME_WITH_VERSION", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 resolvedVer.IndexOf("%ProjectVersion%", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 resolvedVer.Contains("$(")))
+            {
+                throw new InvalidOperationException(
+                    $"`manifest.json` inside `{Path.GetFileName(fullZipPath)}` still has unexpanded version placeholder `{resolvedVer}`. " +
+                    "Re-package the mod properly (e.g. `sdv-dev pack`) or pass `--version <SemVer>` explicitly.");
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedVer))
+            {
+                var verMatch = Regex.Match(zipStem, @"\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b");
+                if (verMatch.Success)
+                    resolvedVer = verMatch.Groups[1].Value;
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedVer))
+            {
+                throw new InvalidOperationException(
+                    $"Could not determine release version from `{Path.GetFileName(fullZipPath)}`. Pass `--version <SemVer>` explicitly.");
+            }
+
+            string archiveRootFolder;
+            string singleTop = topFolders.Count == 1 ? topFolders.First() : (primary?.TopFolder ?? string.Empty);
+            if (!string.IsNullOrWhiteSpace(singleTop) && singleTop.All(ch => ch >= 32 && ch <= 126))
+            {
+                archiveRootFolder = singleTop;
+            }
+            else
+            {
+                archiveRootFolder = ModPackager.ResolveAsciiArchiveFolderName(
+                    modName,
+                    uniqueId,
+                    !string.IsNullOrWhiteSpace(singleTop) ? singleTop : zipStem);
+            }
+
+            var fi = new FileInfo(fullZipPath);
+            fileEntries.Sort(StringComparer.OrdinalIgnoreCase);
+
+            var packInfo = new ModPackageResult
+            {
+                Ok = true,
+                UniqueId = uniqueId,
+                ModName = modName,
+                Version = resolvedVer!,
+                ArchiveRootFolder = archiveRootFolder,
+                OutputZip = fullZipPath,
+                ZipSizeBytes = fi.Length,
+                Sha256 = ModPackager.ComputeSha256Hex(fullZipPath),
+                FileCount = fileEntries.Count,
+                PackagedFiles = fileEntries
+            };
+
+            string? detectedNexusId = primary?.NexusId
+                ?? manifests.Select(m => m.NexusId).FirstOrDefault(id => !string.IsNullOrEmpty(id))
+                ?? TryExtractNexusIdFromDiskManifest(optionalModDir);
+
+            return (packInfo, detectedNexusId);
         }
 
         public static NexusPublishResult PublishUpdate(NexusPublishOptions opts)
         {
-            string fullModDir = Path.GetFullPath(opts.ModDir);
-            if (!Directory.Exists(fullModDir))
-                throw new DirectoryNotFoundException($"Mod directory `{fullModDir}` does not exist.");
-
             string category = NormalizeCategory(opts.Category);
             if (!string.IsNullOrEmpty(opts.FileDescription) && opts.FileDescription!.Length > MaxDescriptionLength)
             {
@@ -136,6 +345,11 @@ namespace SdvKb.Build
                     $"`--description` is {opts.FileDescription.Length} characters, exceeding Nexus API v3's {MaxDescriptionLength}-character limit. " +
                     "Use `--description` for a short file summary and `--changelog` / `--changelog-file` for full release notes.");
             }
+
+            // Step 1: Read metadata directly from the specified `.zip` archive (zero re-compilation, zero static checks!)
+            var (packRes, detectedNexusId) = InspectPrebuiltZipArchive(opts.ZipPath, opts.VersionOverride, opts.OptionalModDir);
+            string zipPath = packRes.OutputZip;
+            string targetVersion = packRes.Version;
 
             var (apiKey, keySource) = KbConfig.ResolveNexusApiKey(opts.ExplicitApiKey);
             if (string.IsNullOrWhiteSpace(apiKey))
@@ -145,61 +359,19 @@ namespace SdvKb.Build
                     "(from Nexus Mods -> Site Preferences -> API Access -> Personal API Key), or set `NEXUS_API_KEY`.");
             }
 
-            string nexusModId = !string.IsNullOrWhiteSpace(opts.ExplicitNexusModId)
+            string? nexusModId = !string.IsNullOrWhiteSpace(opts.ExplicitNexusModId)
                 ? opts.ExplicitNexusModId!.Trim()
-                : ExtractNexusModIdFromManifest(fullModDir);
+                : detectedNexusId;
 
-            if (!Regex.IsMatch(nexusModId, @"^\d+$") || nexusModId == "0")
+            if (string.IsNullOrWhiteSpace(nexusModId))
+            {
+                throw new InvalidOperationException(
+                    $"Could not find a valid `\"Nexus:<ModId>\"` entry in `manifest.json -> UpdateKeys` inside `{Path.GetFileName(zipPath)}` " +
+                    "(e.g. `\"UpdateKeys\": [\"Nexus:56176\"]`). Add its numeric ID to `UpdateKeys` before packing, or pass `--nexus-id <id>`.");
+            }
+
+            if (!Regex.IsMatch(nexusModId!, @"^\d+$") || nexusModId == "0")
                 throw new ArgumentException($"Invalid numeric Nexus mod ID `{nexusModId}`.");
-
-            // Step 1: Build, statically check, and package pure-ASCII-rooted release zip (unless user passed a prebuilt .zip via `--zip`)
-            ModPackageResult packRes;
-            string zipPath;
-            string targetVersion;
-
-            if (!string.IsNullOrWhiteSpace(opts.ExplicitZipPath))
-            {
-                zipPath = Path.GetFullPath(opts.ExplicitZipPath!);
-                if (!File.Exists(zipPath))
-                    throw new FileNotFoundException($"Explicit archive `--zip {zipPath}` does not exist.");
-
-                string manifestPath = Path.Combine(fullModDir, "manifest.json");
-                string fallbackVer = "1.0.0";
-                string fallbackName = Path.GetFileNameWithoutExtension(zipPath);
-                if (File.Exists(manifestPath))
-                {
-                    string resolvedCsprojVer = DotNet6ModCompiler.ResolveProjectSemVerFromCsproj(fullModDir);
-                    string rawMf = DotNet6ModCompiler.ReplaceManifestVersionTokens(File.ReadAllText(manifestPath, Encoding.UTF8), resolvedCsprojVer);
-                    using var mfDoc = JsonDocument.Parse(rawMf, JsoncReadOpts);
-                    if (mfDoc.RootElement.TryGetProperty("Version", out var vEl) && vEl.ValueKind == JsonValueKind.String)
-                        fallbackVer = vEl.GetString() ?? fallbackVer;
-                    if (mfDoc.RootElement.TryGetProperty("Name", out var nEl) && nEl.ValueKind == JsonValueKind.String)
-                        fallbackName = ModPackager.ResolveAsciiArchiveFolderName(nEl.GetString() ?? fallbackName, "", fullModDir);
-                }
-
-                targetVersion = !string.IsNullOrWhiteSpace(opts.VersionOverride) ? opts.VersionOverride!.Trim() : fallbackVer;
-                var fi = new FileInfo(zipPath);
-                packRes = new ModPackageResult
-                {
-                    Ok = true,
-                    ModName = fallbackName,
-                    ArchiveRootFolder = fallbackName,
-                    Version = targetVersion,
-                    OutputZip = zipPath,
-                    ZipSizeBytes = fi.Length
-                };
-            }
-            else
-            {
-                packRes = ModPackager.PackageMod(
-                    fullModDir,
-                    opts.GamePath,
-                    explicitOutZip: null,
-                    skipStaticCheck: opts.SkipStaticCheck,
-                    forceAsciiFolder: true);
-                zipPath = packRes.OutputZip;
-                targetVersion = !string.IsNullOrWhiteSpace(opts.VersionOverride) ? opts.VersionOverride!.Trim() : packRes.Version;
-            }
 
             string apiBase = (!string.IsNullOrWhiteSpace(opts.ApiBaseOverride)
                 ? opts.ApiBaseOverride!.Trim()

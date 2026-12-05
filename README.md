@@ -50,7 +50,7 @@ sdv-dev gen-gmcm .\MyShaderMod
 sdv-dev build .\MyShaderMod --deploy
 sdv-dev check .\MyShaderMod
 sdv-dev pack .\MyShaderMod
-sdv-dev publish .\MyShaderMod --changelog "修复姜岛水面 UV；优化雨夜与雷暴色调" # 走 N 网官方 API v3 免验证一键直传更新并自动归档旧版
+sdv-dev publish ".\MyShaderMod\releases\MyShaderMod 1.0.0.zip" --changelog "修复姜岛水面 UV；优化雨夜与雷暴色调" # 指定 .zip 原样直传 N 网 API v3（零重编译/零二次检查）并归档旧版
 ```
 `sdv-dev check` 会同时检查：
 - 1.6 `GameData` 字段名与类型（含 `Data/TriggerActions` 等 `List<T>` 数组表与食谱斜杠表）；

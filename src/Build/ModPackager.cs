@@ -295,7 +295,7 @@ namespace SdvKb.Build
             return Regex.Replace(cleaned, @"\s+", " ");
         }
 
-        private static string ComputeSha256Hex(string path)
+        internal static string ComputeSha256Hex(string path)
         {
             using var sha = SHA256.Create();
             using var fs = File.OpenRead(path);

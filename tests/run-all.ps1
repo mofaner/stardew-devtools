@@ -778,22 +778,39 @@ public sealed class MockNexusV3TestServer : IDisposable
     $mockPort = $mockSrv.Port
 
     try {
-        # 1) Dry-run verification + pure-ASCII archive folder extraction (`Lumina Valley (流光星露...)` -> `Lumina Valley`)!
-        $dryPub = Invoke-SdvRaw @('publish', $nexusModDir, '--api-key', 'mock_pat_key_999', '--api-base', "http://127.0.0.1:$mockPort/v3", '--dry-run')
-        Assert-True ($dryPub.Code -eq 0) "sdv-dev publish --dry-run succeeded: $($dryPub.Text)"
+        # 0) Package `.zip` once via `sdv-dev pack` (stripping CJK subtitle `Lumina Valley (流光星露...)` -> `Lumina Valley`),
+        #    then write a broken `.cs` file into `$nexusModDir` to PROVE `sdv-dev publish <Archive.zip>` NEVER re-runs build or check!
+        $packLumina = Invoke-SdvRaw @('pack', $nexusModDir)
+        Assert-True ($packLumina.Code -eq 0) "sdv-dev pack LuminaMockMod succeeded: $($packLumina.Text)"
+        $packLuminaObj = $packLumina.Text | ConvertFrom-Json
+        $luminaZip = $packLuminaObj.OutputZip
+        Assert-True ((Test-Path -LiteralPath $luminaZip) -and $packLuminaObj.ArchiveRootFolder -eq 'Lumina Valley') "Pack produced pure ASCII archive '$luminaZip'"
+
+        # Passing a directory instead of a `.zip` to `publish` must fail fast with a clear hint pointing to the `.zip`!
+        $dirReject = Invoke-SdvRaw @('publish', $nexusModDir, '--api-key', 'mock_pat_key_999', '--dry-run')
+        Assert-True ($dirReject.Code -ne 0) "Passing directory to publish rejected cleanly without building"
+        Assert-Contains $dirReject.Text ".zip" "Directory rejection hint instructs passing explicit .zip archive"
+
+        # Inject broken source into `$nexusModDir` so any hidden build/check inside `publish` would immediately explode
+        [System.IO.File]::WriteAllText((Join-Path $nexusModDir "BrokenAfterPack.cs"), "THIS WILL NOT COMPILE @@@;", [System.Text.UTF8Encoding]::new($false))
+
+        # 1) Dry-run verification directly from `<Archive.zip>` (reads manifest.json inside zip, zero compile/check)!
+        $dryPub = Invoke-SdvRaw @('publish', $luminaZip, '--api-key', 'mock_pat_key_999', '--api-base', "http://127.0.0.1:$mockPort/v3", '--dry-run')
+        Assert-True ($dryPub.Code -eq 0) "sdv-dev publish <Archive.zip> --dry-run succeeded: $($dryPub.Text)"
         $dryObj = $dryPub.Text | ConvertFrom-Json
-        Assert-True ($dryObj.Package.ArchiveRootFolder -eq 'Lumina Valley') "Pack stripped CJK subtitle to pure ASCII folder 'Lumina Valley' (got '$($dryObj.Package.ArchiveRootFolder)')"
+        Assert-True ($dryObj.Package.ArchiveRootFolder -eq 'Lumina Valley' -and $dryObj.NexusModId -eq '56176') "Extracted ArchiveRootFolder='Lumina Valley' & Nexus:56176 straight from .zip"
         Assert-True ($dryObj.TargetFileId -eq 'file_chain_888' -and $dryObj.PreviousFileVersion -eq '4.0.0') "Auto-resolved main file update chain file_id=file_chain_888 without manual config"
         Assert-True ($dryObj.DisplayFileName -eq 'Lumina Valley 4.1.0') "Auto-bumped display file name 4.0.0 -> 4.1.0"
 
         # 2) Duplicate version guard: attempting to publish 4.0.0 without --force must abort BEFORE uploading!
-        $dupPub = Invoke-SdvRaw @('publish', $nexusModDir, '--version', '4.0.0', '--api-key', 'mock_pat_key_999', '--api-base', "http://127.0.0.1:$mockPort/v3")
+        $dupPub = Invoke-SdvRaw @('publish', '--zip', $luminaZip, '--version', '4.0.0', '--api-key', 'mock_pat_key_999', '--api-base', "http://127.0.0.1:$mockPort/v3")
         Assert-True ($dupPub.Code -ne 0) "Duplicate version 4.0.0 blocked before upload"
         Assert-True ([int]$mockSrv.UploadedBytes -eq 0) "Zero bytes uploaded when duplicate version blocked"
 
-        # 3) Full 1 -> N publish with S3 multipart upload, archive old version, update mod version, and changelog!
+        # 3) Full 1 -> N publish of exact prebuilt `.zip` bytes with S3 multipart upload, archive old version, update mod version, and changelog!
+        $expectedZipLen = (Get-Item -LiteralPath $luminaZip).Length
         $realPub = Invoke-SdvRaw @(
-            'publish', $nexusModDir,
+            'publish', $luminaZip,
             '--api-key', 'mock_pat_key_999',
             '--api-base', "http://127.0.0.1:$mockPort/v3",
             '--description', 'Natural lighting and water shader update.',
@@ -802,7 +819,7 @@ public sealed class MockNexusV3TestServer : IDisposable
         Assert-True ($realPub.Code -eq 0) "Full sdv-dev publish v3 pipeline succeeded: $($realPub.Text)"
         $realPubObj = $realPub.Text | ConvertFrom-Json
         Assert-True ($realPubObj.CreatedVersionId -eq 'ver_new_410' -and $realPubObj.ChangelogSubmitted -eq $true -and $realPubObj.ArchivedPreviousFile -eq $true) "Publish created ver_new_410, archived 4.0.0, and submitted changelog"
-        Assert-True ([int]$mockSrv.UploadedBytes -gt 100) "S3 PUT uploaded $($mockSrv.UploadedBytes) zip bytes"
+        Assert-True ([int]$mockSrv.UploadedBytes -eq [int]$expectedZipLen) "S3 PUT uploaded exact byte-for-byte zip length ($expectedZipLen bytes)"
         Assert-Contains $mockSrv.CompletedXml '<ETag>etag_chunk_001</ETag>' "S3 CompleteMultipartUpload XML stripped quotes from ETag"
         Assert-Contains $mockSrv.VersionPayload '"archive_existing_file":true' "Version payload enabled archive_existing_file"
         Assert-Contains $mockSrv.VersionPayload '"update_mod_version":true' "Version payload enabled update_mod_version"
